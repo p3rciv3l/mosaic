@@ -13,6 +13,30 @@ from reveal_research import Visit
 
 
 class SessionBrowserTests(unittest.TestCase):
+    def test_zero_matches_needs_post_search_alert_and_inactive_report_screen(self):
+        page = Mock()
+        modal = page.get_by_role.return_value.filter.return_value.filter.return_value
+        modal.count.return_value = 1
+        modal.get_by_role.return_value.count.return_value = 1
+        page.locator.return_value.count.return_value = 0
+        counts = {'zero': 1, 'reports': 2}
+        def controls(page, pattern):
+            control = Mock()
+            control.count.return_value = counts['zero' if '0 best' in pattern else 'reports']
+            return control
+        driver.control.side_effect = controls
+        self.assertEqual(driver.empty_report_since(page, None, 2), 2)
+        self.assertEqual(driver.empty_report_since(page, 2, 7), 2)
+        modal.count.return_value = 0
+        self.assertIsNone(driver.empty_report_since(page, 2, 7))
+        modal.count.return_value = 1
+        page.locator.return_value.count.return_value = 1
+        self.assertIsNone(driver.empty_report_since(page, 2, 7))
+        page.locator.return_value.count.return_value = 0
+        for missing in counts:
+            with patch.dict(counts, {missing: 0}):
+                self.assertIsNone(driver.empty_report_since(page, 2, 7))
+
     def test_no_results_notice_is_terminal_without_matching_alert_advertising(self):
         for notice in ("We Haven't Found Any Results With Your Face.",
                        "We Haven’t Found Any Results With Your Face.", 'No matches found.'):

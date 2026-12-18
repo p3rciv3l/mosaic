@@ -273,6 +273,19 @@ def ready_chooser(page, guard, mark=None):
     raise JobError('The upload picker did not open. No photo selected.')
 
 
+def empty_report_since(page, since, now):
+    """A loading counter alone is inconclusive. Require the post-search alert and disabled report."""
+    alert = page.get_by_role('dialog').filter(has_text='Stay Updated On New Results').filter(visible=True)
+    if (alert.count() != 1 or alert.get_by_role('button', name='Not Now', exact=True).count() != 1
+            or alert.get_by_role('button', name='Create Alert', exact=True).count() != 1):
+        return None
+    if (not control(page, r'^(?:premium search\s+)?0 best matches loaded$').count()
+            or not control(page, r'^generate report$').count()
+            or page.locator('[aria-busy=true]:visible, [role=progressbar]:visible').count()):
+        return None
+    return now if since is None else since
+
+
 def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
     """One attempt. A timeout or an uncertain result never replays the file or search."""
     def guard():
@@ -355,6 +368,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
         deadline = time.monotonic() + timeout
         start_deadline = min(deadline, time.monotonic() + SEARCH_START_TIMEOUT)
         observe_at = time.monotonic() + 5
+        empty_since = None
         waiting = 'Start Search'
         while time.monotonic() < (deadline if started else start_deadline):
             guard()
@@ -398,6 +412,14 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 if best.count():
                     mark('resultsVisible')
                     waiting, target = 'Generate Report', generate
+                    if not generate.count():
+                        now = time.monotonic()
+                        empty_since = empty_report_since(page, empty_since, now)
+                        if empty_since is not None and now - empty_since >= 5 and not generate.count():
+                            mark('zeroMatches')
+                            return result('no_match')
+                    else:
+                        empty_since = None
                     if unique(generate, waiting):
                         if download.count() or create.count():
                             raise JobError('Unexpected prior PDF control. No retry.')
@@ -409,6 +431,8 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                         generate.click(timeout=3000)
                         mark('reportRequested', requested)
                         continue
+                else:
+                    empty_since = None
             elif not clicked:
                 waiting, target = 'PDF download', download
                 if not form_submitted:
