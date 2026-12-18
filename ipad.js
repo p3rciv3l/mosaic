@@ -127,10 +127,10 @@ async function preview(){
     if(!s.paired){
       clearTimeout(s.timer); s.paired=true;
       const live=s.live=JSON.parse(e.data).mode==='live';
-      $('header span').textContent=live?'One live visit':'Fictional rehearsal';
+      $('header span').textContent=live?'Live visits':'Fictional rehearsal';
       $('h1').textContent='Connected';
       $('#info').textContent=live?
-        'For one participant who has agreed. Starting sends the first steady photo to PimEyes automatically and shows the name and public findings here. Matches can be wrong.':
+        'Obtain verbal consent before each arrival. Each visit sends one photo to PimEyes automatically and displays the name and public findings here. A return can show earlier findings. Matches can be wrong.':
         'Enter full screen and hold still for a fictional reveal. The screen stays black between visits.';
       label.textContent=live?'Start live · full screen':'Enter full screen'; next.disabled=false;
     }
@@ -189,7 +189,7 @@ window.mosaicDisplay=receive=>{
   const s=current;
   if(!s?.active)return;
   s.receive=receive;
-  s.channel.send(JSON.stringify({action:'ready',mode:s.live?'live-once-verbal':'rehearsal'}));
+  s.channel.send(JSON.stringify({action:'ready',mode:s.live?'live-verbal-v1':'rehearsal'}));
   if(s.latest)receive(s.latest);
   return data=>{
     if(s===current && s.channel.readyState==='open')s.channel.send(JSON.stringify(data));
