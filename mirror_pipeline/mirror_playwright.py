@@ -1,0 +1,595 @@
+"""Visible local Chrome for setup, authorized one-shot visits and opt-in sessions."""
+
+from base64 import b64decode
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import suppress
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from urllib.parse import urlsplit
+
+from playwright.sync_api import Error, TimeoutError as PlaywrightTimeout, sync_playwright
+
+from mirror_download import completed_pdf
+from mirror_queue import sha256_image
+from reveal_codex import JobError
+from reveal_sources import MAX_REPORT
+
+HOME = 'https://pimeyes.com/en'
+PROFILE = Path.home() / 'Library' / 'Application Support' / 'Mosaic' / 'Playwright'
+FILE_INPUT = 'main input[type=file][accept*="image/jpeg"]:not([capture])'
+COOKIE_BANNER = '#CybotCookiebotDialog:visible'
+LOGIN = re.compile(r'^log in$', re.I)
+READ_LINK = Path(__file__).with_name('read_report_link.js').read_text(encoding='utf-8')
+
+
+def open_chrome(engine, *, profile=None, accept_downloads=True):
+    """Use the same visible Chrome profile and native window size for both launchers."""
+    profile = PROFILE if profile is None else profile
+    profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        return engine.chromium.launch_persistent_context(
+            profile, channel='chrome', headless=False, no_viewport=True, chromium_sandbox=True,
+            accept_downloads=accept_downloads, timeout=15000)
+    except Error as exc:
+        raise JobError('Could not open the Mirror Chrome profile. Close any other Mirror or '
+                       'sign-in window and check that Google Chrome is installed.') from exc
+
+
+def sign_in():
+    """One-time local setup. Only the user interacts with the sign-in form."""
+    with sync_playwright() as engine:
+        context = open_chrome(engine)
+        page = None
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto(HOME, wait_until='domcontentloaded', timeout=15000)
+            trusted(page)
+            login = page.get_by_role('button', name=LOGIN)
+            if login.count() == 1:
+                login.click()
+                print('Sign in to PimEyes here. Close the setup window when finished.', flush=True)
+                if not page.is_closed():
+                    page.wait_for_event('close', timeout=0)
+            else:
+                print('No sign-in control detected. Setup window closing.', flush=True)
+        except Error:
+            if page is None or not page.is_closed():
+                raise
+        finally:
+            context.close()
+
+
+def trusted(page):
+    location = urlsplit(page.url)
+    if (location.scheme, location.hostname, location.port) != ('https', 'pimeyes.com', None):
+        raise JobError('Unexpected page. Stopping before the next action.')
+
+
+def result(status, name=''):
+    return dict(status=status, filename=name, stage='', tab='', note='')
+
+
+def control(page, pattern, *, active=False):
+    name = re.compile(pattern, re.I)
+    disabled = False if active else None
+    buttons = page.get_by_role('button', name=name, disabled=disabled)
+    links = page.get_by_role('link', name=name, disabled=disabled)
+    return buttons.or_(links).filter(visible=True)
+
+
+def unique(locator, label):
+    count = locator.count()
+    if count > 1:
+        raise JobError(f'Ambiguous {label} controls. No retry.')
+    return count == 1
+
+
+def check_visit(run, stop):
+    if stop.is_set() or run.cancel.is_set() or run.hidden:
+        raise JobError('Visit interrupted.')
+
+
+def decline_cookies(page, validate=trusted):
+    """Only deny optional cookies within the known Cookiebot banner."""
+    banner = page.locator(COOKIE_BANNER)
+    if not banner.count():
+        return False
+    deny = banner.get_by_text(re.compile(r'^(?:deny|decline)$', re.I)).filter(visible=True)
+    if banner.count() != 1 or deny.count() != 1 or not deny.is_enabled():
+        raise JobError('No unique cookie decline option. Visit stopped.')
+    validate(page)
+    deny.click(timeout=1500)
+    banner.wait_for(state='hidden', timeout=1500)
+    validate(page)
+    return True
+
+
+def access_prompts(page):
+    login = control(page, r'^(?:log in|sign in)$')
+    prompt = re.compile(
+        r"^(?:captcha|verify (?:you are|that you are|you['’]re) (?:a )?human|"
+        r'(?:human |security )?verification(?: required)?|complete the captcha)[.!]?$', re.I)
+    verification = page.get_by_text(prompt).or_(
+        page.get_by_role('dialog', name=prompt)).filter(visible=True)
+    error = page.get_by_text(re.compile(
+        r'^An unexpected error occurred\.(?: Please try again in a moment\.)?$', re.I
+    )).filter(visible=True)
+    return login, verification, error
+
+
+def check_access(login, verification, error):
+    if error.count():
+        raise JobError('Site reported an error. No retry.')
+    if login.count():
+        raise JobError('Sign in to the separate Playwright Chrome profile first.')
+    if verification.count():
+        raise JobError('Verification required. Visit stopped.')
+
+
+def save_report(downloads, run, photo, report, stop):
+    if len(downloads) != 1:
+        raise JobError('Unexpected download count.')
+    tmp = photo.parent / 'report.part'
+    downloads[0].save_as(str(tmp))
+    check_visit(run, stop)
+    if len(downloads) != 1:
+        raise JobError('Unexpected download count.')
+    return publish_report(tmp, run, report, stop)
+
+
+def publish_report(tmp, run, report, stop):
+    pdf = completed_pdf(tmp)
+    if not pdf:
+        raise JobError('Report was not a complete PDF.')
+    # Exclusive create prevents a stale download from replacing another visit.
+    check_visit(run, stop)
+    with os.fdopen(os.open(report, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600), 'wb') as out:
+        out.write(pdf)
+    return result('downloaded', report.name)
+
+
+def read_report_link(link, tmp, deadline, guard, mark):
+    """An inline Chrome PDF viewer opens a tab without emitting a download."""
+    guard()
+    started = time.monotonic()
+    deadline = min(deadline, started + 15)
+    remaining = int((deadline - started) * 1000)
+    if remaining <= 0:
+        raise JobError('Timed out waiting for PDF link. No retry.')
+    task = link.evaluate_handle(READ_LINK, [MAX_REPORT, remaining], timeout=remaining)
+    try:
+        if not task.evaluate('task => !!task'):
+            raise JobError('Unexpected PDF link. No retry.')
+        mark('downloadStarted', started)
+        while True:
+            guard()
+            if time.monotonic() >= deadline:
+                raise JobError('Timed out reading PDF. No retry.')
+            encoded = task.evaluate('task => task.wait()')
+            if encoded is not None:
+                break
+    finally:
+        with suppress(Error):
+            task.evaluate('task => task?.abort()')
+            task.dispose()
+    guard()
+    if not encoded or len(encoded) > 4 * ((MAX_REPORT + 2) // 3):
+        raise JobError('Cannot verify PDF response. No retry.')
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600), 'wb') as out:
+        out.write(b64decode(encoded, validate=True))
+
+
+def wait_for_change(page, target, blockers, deadline):
+    # Bound each wait so cancellation and automatic downloads without a DOM
+    # change are noticed even while waiting for a control.
+    remaining = max(1, min(125, (deadline - time.monotonic()) * 1000))
+    try:
+        if target is None:
+            page.wait_for_event('download', timeout=remaining)
+        else:
+            # Any match wakes us. Only a fresh strict locator may be clicked.
+            target.or_(blockers).first.wait_for(state='attached', timeout=remaining)
+    except PlaywrightTimeout:
+        pass
+
+
+def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
+    """One attempt. A timeout or an uncertain result never replays the file or search."""
+    def guard():
+        check_visit(run, stop)
+        validate(page)
+
+    def mark(key, at=None):
+        if key not in run.timings:
+            elapsed = (time.monotonic() if at is None else at) - run.started
+            run.timings[key] = round(elapsed, 4)
+            print(f'Playwright {key} at {elapsed:.3f} s', flush=True)
+
+    guard()
+    login, verification, error = access_prompts(page)
+    check_access(login, verification, error)
+    decline_cookies(page, validate)
+    field = page.locator(FILE_INPUT)
+    if field.count() != 1 or run.photos != [photo] or run.hashes != [sha256_image(photo)]:
+        raise JobError('No unique upload input or frame changed.')
+    if report.exists() or report.is_symlink():
+        raise JobError('Report destination already exists.')
+    if control(page, r'^generate report$').count():
+        raise JobError('Unexpected prior search results.')
+
+    modal = page.get_by_role('dialog').filter(visible=True)
+    unchecked = page.locator('input[type=checkbox]:visible:not(:checked)').or_(
+        modal.get_by_role('checkbox', checked=False))
+    start = control(page, r'^start search$', active=True)
+    generate = control(page, r'^generate report$', active=True)
+    create = control(page, r'^create report$', active=True)
+    download = control(page, r'^(?:pdf|download(?: (?:the )?(?:pdf|report|pdf report|report pdf))?)$',
+                       active=True)
+    empty = page.get_by_text(re.compile(
+        r'^no (?:best )?(?:results?|match(?:es)?)(?: found)?[.!]?$', re.I)).filter(visible=True)
+    best = page.get_by_text(re.compile(
+        r'^best(?: match(?:es)?| results)?(?:\s*\(\d+\))?$', re.I)).filter(visible=True)
+    blockers = login.or_(verification).or_(error).or_(unchecked)
+    if unchecked.count():
+        return result('terms')
+    downloads = []
+    started = generated = form_submitted = clicked = False
+
+    def received(item):
+        downloads.append(item)
+        mark('downloadStarted')
+
+    def guard_link():
+        guard()
+        if downloads:
+            raise JobError('Unexpected download count.')
+
+    page.on('download', received)
+    try:
+        guard()
+        mark('browserReady')
+        field.set_input_files(str(photo), timeout=3500)
+        mark('fileSelected')
+        deadline = time.monotonic() + timeout
+        waiting = 'Start Search'
+        while time.monotonic() < deadline:
+            guard()
+            check_access(login, verification, error)
+            if decline_cookies(page, validate):
+                continue
+            if unchecked.count():
+                return result('terms')
+            if downloads:
+                if not generated:
+                    raise JobError('Unexpected download before report request.')
+                guard()
+                step = save_report(downloads, run, photo, report, stop)
+                mark('pdfVerified')
+                return step
+            if not started:
+                dialogs = modal.count()
+                if dialogs > 1:
+                    raise JobError('Ambiguous search dialogs.')
+                target = control(modal, r'^start search$', active=True) if dialogs else start
+                if unique(target, 'Start Search'):
+                    guard()
+                    submitted = time.monotonic()
+                    target.click(timeout=3000)
+                    started = True
+                    mark('searchStarted', submitted)
+                    blockers = blockers.or_(empty)
+                    continue
+            elif empty.count():
+                return result('no_match')
+            elif not generated:
+                waiting, target = 'visible results', best
+                if best.count():
+                    mark('resultsVisible')
+                    waiting, target = 'Generate Report', generate
+                    if unique(generate, waiting):
+                        if download.count() or create.count():
+                            raise JobError('Unexpected prior PDF control. No retry.')
+                        guard()
+                        if downloads:
+                            raise JobError('Unexpected download before report request.')
+                        generated = True
+                        requested = time.monotonic()
+                        generate.click(timeout=3000)
+                        mark('reportRequested', requested)
+                        continue
+            elif not clicked:
+                waiting, target = 'PDF download', download
+                if not form_submitted:
+                    target = download.or_(create)
+                    if unique(create, 'Create report'):
+                        mark('reportFormVisible')
+                        form = page.locator('form').filter(has=create)
+                        name = form.get_by_placeholder('Enter file name', exact=True)
+                        copy = form.get_by_role('checkbox', checked=False)
+                        if (download.count() or form.count() != 1 or name.count() != 1
+                                or form.get_by_role('checkbox').count() != 1 or copy.count() != 1
+                                or not form.get_by_text(re.compile(r'^Send a copy to', re.I)).count()):
+                            raise JobError('Cannot verify a download-only report. No retry.')
+                        guard()
+                        name.fill(report.stem, timeout=2000)
+                        if name.input_value() != report.stem or copy.count() != 1 or downloads:
+                            raise JobError('Report settings changed. No retry.')
+                        guard()
+                        form_submitted = True
+                        requested = time.monotonic()
+                        form.get_by_role('button', name=re.compile(r'^create report$', re.I)).click(timeout=3000)
+                        mark('reportSubmitClicked', requested)
+                        print('Playwright waiting for PimEyes to make the PDF available.', flush=True)
+                        continue
+                if unique(download, 'PDF'):
+                    mark('pdfLinkVisible')
+                    inline = download.evaluate(
+                        """el => el.matches('a[target="_blank" i]:not([download])')""")
+                    guard()
+                    if downloads:
+                        continue  # The report action already started a download.
+                    if inline:
+                        tmp = photo.parent / 'report.part'
+                        read_report_link(download, tmp, deadline, guard_link, mark)
+                        check_access(login, verification, error)
+                        if unchecked.count():
+                            return result('terms')
+                        guard_link()
+                        step = publish_report(tmp, run, report, stop)
+                        mark('pdfVerified')
+                        return step
+                    clicked = True
+                    download.click(timeout=3000)
+                    deadline = min(deadline, time.monotonic() + 15)
+                    continue
+            else:
+                waiting, target = 'download confirmation', None
+
+            if not downloads:
+                wait_for_change(page, target, blockers, deadline)
+        raise JobError(f'Timed out waiting for {waiting}. No retry.')
+    finally:
+        page.remove_listener('download', received)
+
+
+class PlaywrightBrowser:
+    """Keep all Playwright API calls on one thread, separate from the live camera."""
+    def __init__(self, photo, report):
+        self.photo, self.report = photo, report
+        self.stop = threading.Event()
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='playwright')
+        self.engine = self.context = self.page = None
+        self.ready = False
+
+    def prepare(self, shutdown):
+        self._wait(self.pool.submit(self._open), shutdown)
+
+    def _open(self):
+        self.engine = sync_playwright().start()
+        self.context = open_chrome(self.engine)
+        self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+        self.page.set_default_timeout(3000)
+        self.page.goto(HOME, wait_until='domcontentloaded', timeout=15000)
+        trusted(self.page)
+        login, verification, error = access_prompts(self.page)
+        field = self.page.locator(FILE_INPUT)
+        field.or_(login).or_(verification).or_(error).first.wait_for(state='attached', timeout=6000)
+        trusted(self.page)
+        check_access(login, verification, error)
+        if field.count() != 1:
+            raise JobError('Unable to verify upload control.')
+        self.ready = True
+
+    def ready_for_frame(self):
+        return self.ready and not self.stop.is_set()
+
+    def search(self, run):
+        if not self.ready_for_frame():
+            raise JobError('Browser is not ready.')
+        self.ready = False
+        return self._wait(self.pool.submit(run_search, self.page, run, self.photo, self.report, self.stop),
+                          run.cancel)
+
+    def _wait(self, future, cancel):
+        while not future.done():
+            if self.stop.is_set() or cancel.is_set():
+                raise JobError('Visit interrupted.')
+            wait([future], timeout=.025)
+        try:
+            return future.result()
+        except Error as exc:
+            raise JobError('Playwright browser stopped (' + type(exc).__name__ + '). No retry.') from None
+
+    def _close(self):
+        try:
+            if self.context:
+                self.context.close()
+        finally:
+            if self.engine:
+                self.engine.stop()
+
+    def close(self):
+        if not self.stop.is_set():
+            self.stop.set()
+            self.pool.submit(self._close)
+            self.pool.shutdown(wait=False)
+
+
+class SessionBrowser:
+    """One connection to the owner's Chrome, one owned tab, one attempt per visit."""
+    def __init__(self, downloads):
+        self.downloads = Path(downloads).resolve()
+        self.engine = self.browser = self.context = self.page = None
+        self.shutdown = None
+        self.stop = threading.Event()
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='session-chrome')
+        self.lock = threading.Lock()
+        self.pending = None
+        self.used = set()
+        self.blank = True
+
+    def _active(self):
+        if self.stop.is_set() or self.shutdown is None or self.shutdown.is_set():
+            raise JobError('Chrome session stopped.')
+
+    @staticmethod
+    def _wait(task):
+        try:
+            return task.result()
+        except Error as exc:
+            raise JobError(f'Chrome session stopped ({type(exc).__name__}). No retry.') from None
+
+    def prepare(self, shutdown):
+        with self.lock:
+            if self.shutdown is not None or not self.downloads.is_dir():
+                raise JobError('Cannot prepare Chrome session.')
+            self.shutdown = shutdown
+            self._active()
+            self.pending = task = self.pool.submit(self._open)
+        try:
+            self._wait(task)
+        except Exception:
+            self.close()
+            raise
+
+    def _open(self):
+        self.engine = sync_playwright().start()
+        # Leave Chrome's normal download and display preferences alone.
+        self.browser = self.engine.chromium.connect_over_cdp(
+            'http://127.0.0.1:9222', is_local=True, no_defaults=True, timeout=10000)
+        self._active()
+        contexts = self.browser.contexts
+        if len(contexts) != 1:
+            raise JobError('Cannot identify a unique regular Chrome context.')
+        self.context = contexts[0]
+        self.page = self.context.new_page()
+        self.page.set_default_timeout(3000)
+        agent = self.page.evaluate('navigator.userAgent')
+        if ' Chrome/' not in agent or 'HeadlessChrome/' in agent or ' Edg/' in agent:
+            raise JobError('Expected visible Google Chrome.')
+        self._home()
+
+    def _home(self):
+        """Navigate only our blank tab. Recheck warmed controls before every upload."""
+        self._active()
+        page = self.page
+        if (not self.browser.is_connected() or self.browser.contexts != [self.context]
+                or page.is_closed()):
+            raise JobError('Chrome session changed. No retry.')
+        if self.blank:
+            if page.url != 'about:blank':
+                raise JobError('Chrome tab changed. No retry.')
+            page.goto(HOME, wait_until='domcontentloaded', timeout=15000)
+            self.blank = False
+        trusted(page)
+        if page.url.rstrip('/') != HOME:
+            raise JobError('Expected a fresh search page.')
+        login, verification, error = access_prompts(page)
+        field = page.locator(FILE_INPUT)
+        field.or_(login).or_(verification).or_(error).first.wait_for(state='attached', timeout=6000)
+        if login.count():
+            raise JobError('Sign in to the connected Chrome window before starting the session.')
+        check_access(login, verification, error)
+        trusted(page)
+        if (page.url.rstrip('/') != HOME or field.count() != 1 or field.input_value()
+                or control(page, r'^(?:start search|generate report|create report)$').count()):
+            raise JobError('Expected one empty upload control and no prior search.')
+
+    def search(self, run):
+        with self.lock:
+            self._active()
+            if self.pending is None or not self.pending.done():
+                raise JobError('Chrome is not ready for another visit.')
+            if (not isinstance(run.id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', run.id)
+                    or run.id in self.used):
+                raise JobError('Invalid or already submitted visit.')
+            # Reserve before dispatch. A failed, interrupted or uncertain attempt
+            # must never become eligible for a second submission.
+            self.used.add(run.id)
+            self.pending = task = self.pool.submit(self._search, run, run.id)
+        return self._wait(task)
+
+    def _search(self, run, visit_id):
+        report = self.downloads / f'mirror-{visit_id}.pdf'
+
+        def authorized():
+            self._active()
+            check_visit(run, self.stop)
+            if (run.id != visit_id or not isinstance(run.consent, Mapping) or
+                    not all(run.consent.get(key) is True for key in ('search', 'publicReveal', 'chrome'))):
+                raise JobError('Missing visit permission.')
+
+        with run.lock:
+            authorized()
+            if (not run.scratch or 'browserReady' in run.timings
+                    or not isinstance(run.photos, list) or len(run.photos) != 1
+                    or not isinstance(run.hashes, list) or len(run.hashes) != 1
+                    or report.exists() or report.is_symlink()):
+                raise JobError('Expected one fresh frame and report destination.')
+            photo, digest = run.photos[0], run.hashes[0]
+            try:
+                if (not isinstance(photo, Path) or photo.suffix.lower() not in ('.jpg', '.jpeg', '.png')
+                        or photo.parent != Path(run.scratch.name).resolve()
+                        or os.path.lexists(photo.parent / 'report.part')
+                        or digest != sha256_image(photo)):
+                    raise JobError('Visit frame changed.')
+            except (ValueError, OSError):
+                raise JobError('Cannot verify visit frame.') from None
+
+        def validate(page):
+            trusted(page)
+            with run.lock:
+                authorized()
+                if run.photos != [photo] or run.hashes != [digest]:
+                    raise JobError('Visit frame changed.')
+                if 'browserReady' not in run.timings and page.url.rstrip('/') != HOME:
+                    raise JobError('Unexpected page before upload.')
+
+        self._home()
+        validate(self.page)
+        try:
+            return run_search(self.page, run, photo, report, run.cancel, validate=validate)
+        finally:
+            # Clear the previous results even on cancellation. Never navigate a
+            # repurposed tab or try the same visit again after a failure.
+            self._clear_tab()
+
+    def _clear_tab(self, *, closing=False):
+        if self.page is None or self.page.is_closed():
+            return
+        if self.page.url != 'about:blank':
+            trusted(self.page)
+        if closing and len(self.context.pages) > 1:
+            self.page.close()
+        elif self.page.url != 'about:blank':
+            self.page.goto('about:blank', wait_until='commit', timeout=3000)
+        self.blank = True
+
+    def _disconnect(self):
+        try:
+            with suppress(Error, JobError):
+                self._clear_tab(closing=True)
+        finally:
+            if self.engine:
+                self.engine.stop()
+
+    def close(self):
+        with self.lock:
+            if self.stop.is_set():
+                return
+            self.stop.set()
+            self.pool.submit(self._disconnect)
+        self.pool.shutdown(wait=True)
+
+
+if __name__ == '__main__':
+    try:
+        sign_in()
+    except JobError as exc:
+        raise SystemExit(str(exc)) from None
+    except Error:
+        raise SystemExit('Chrome could not complete sign-in setup. Check the connection and retry.') from None

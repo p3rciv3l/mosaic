@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mirror</title>
+<style>
+* { box-sizing:border-box }
+html,body { background:#000; color:white; margin:0; height:100%; overflow:hidden; cursor:none }
+body { --left:5.7vw; --top:8.2vh; --title:min(14vw,18vh); --line:min(3.2vw,5.35vh);
+       font-family:Helvetica,"Helvetica Neue",Arial,sans-serif; font-kerning:normal;
+       -webkit-font-smoothing:antialiased; -webkit-text-size-adjust:100% }
+main { position:absolute; inset:0; overflow:hidden; pointer-events:none }
+h1,p,#echo { letter-spacing:-.062em; margin:0 }
+h1 { position:absolute; top:var(--top); left:calc(var(--left) - .058em); right:3vw;
+     z-index:2; font-size:var(--title); font-weight:700; line-height:.88; text-wrap:balance }
+section { position:absolute; inset:auto var(--left) 0; overflow:hidden; display:flex;
+          flex-direction:column-reverse; justify-content:flex-end;
+          mask-image:linear-gradient(#000 65%,#0000) }
+p,#echo { color:#ff191b; font-size:var(--line); font-weight:400; line-height:1.02;
+          text-wrap:pretty; overflow-wrap:anywhere; flex:none }
+#echo { position:absolute; left:var(--left); right:var(--left); white-space:pre-line;
+        pointer-events:none; opacity:.11; mask-image:linear-gradient(#0000,#000 80%) }
+@media (prefers-reduced-motion:no-preference) {
+  h1.corrected { animation:replace-name .38s cubic-bezier(.2,.7,.2,1) }
+  h1.corrected::after { content:""; position:absolute; height:100%; width:.24vw;
+    background:white; box-shadow:0 0 .8vw white; top:0; animation:sweep .38s cubic-bezier(.2,.7,.2,1) forwards }
+  section.returning { animation:restore .39s ease-out }
+  @keyframes replace-name { from {clip-path:inset(-20% 100% -20% 0)} to {clip-path:inset(-20% 0 -20% 0)} }
+  @keyframes sweep { from {left:0; opacity:1} to {left:99.6%; opacity:0} }
+  @keyframes restore { from {filter:brightness(2.4)} to {filter:brightness(1)} }
+}
+@media (orientation:portrait) {
+  body { --top:8vh; --title:15.5vw; --line:min(5.4vw,3.45vh) }
+}
+
+[hidden] { display:none!important }
+body { user-select:none; -webkit-user-select:none; touch-action:manipulation }
+#entry { height:100dvh; position:fixed; inset:0; display:flex; flex-direction:column;
+         align-items:center; justify-content:center; text-align:center; gap:3.1vh; padding:4vw }
+#target { position:relative; width:min(40vw,34vh); aspect-ratio:4/5; flex:none; color:#ff2727 }
+#target svg { width:100%; height:100%; display:block }
+#portrait { fill:#ff2424 }
+#begin, #message { font:700 min(10vw,10vh)/1.01 Helvetica,"Helvetica Neue",Arial,sans-serif; letter-spacing:-.062em;
+                   margin:0; padding:0; background:none; color:white; border:none }
+#begin { display:flex; align-items:center; gap:.3em; cursor:pointer }
+#begin svg { width:.73em; height:.73em; color:#ff2626; transition:transform .25s }
+#begin:hover svg,#begin:focus-visible svg {transform:translateX(.08em)}
+#begin:focus-visible { outline:2px solid #ff2424; outline-offset:12px }
+#caption { max-width:47ch; color:#c4c4c4; font-size:clamp(17px,2.5vh,28px); line-height:1.14;
+           text-wrap:balance; letter-spacing:-.062em }
+#hint { color:#ff3434; font-size:clamp(15px,2vh,22px); letter-spacing:-.062em; margin-top:.4em }
+#preview { position:fixed; bottom:3vh; left:0; width:100%; text-align:center;
+           font-size:14px; color:#aaa; letter-spacing:-.062em }
+body:has(#begin:not([hidden])) { cursor:auto }
+#entry.waiting #portrait { animation:pulse 2.1s ease-in-out infinite alternate }
+#scan { display:none; fill:#ff1d21 }
+#entry.waiting #scan {display:block; animation:scan 2.5s ease-in-out infinite alternate}
+@keyframes pulse { to { opacity:.32 } }
+@keyframes scan { from { transform:translateY(8px) } to { transform:translateY(116px) } }
+@media (prefers-reduced-motion:reduce){ #entry.waiting #scan {display:none} #entry.waiting #portrait{animation:none} }
+@media (orientation:portrait) {
+  #target {width:min(61vw,32vh)}
+  #begin, #message {font-size:min(12vw,9vh)}
+  #caption {max-width:36ch;font-size:clamp(15px,3.7vw,26px)}
+}
+@media (max-height:480px) { #target{width:21vh} #entry{padding:1vh 4vw;gap:2vh} }
+</style>
+<div id="entry" hidden>
+  <div id="target" aria-hidden="true">
+    <svg viewBox="0 0 100 125" fill="none">
+      <path d="M1 14V1H14M86 1H99V14M1 111V124H14M86 124H99V111" stroke="currentColor" stroke-width="1"/>
+      <g id="portrait"></g>
+      <rect id="scan" width="98" height=".5" x="1"/>
+    </svg>
+  </div>
+  <button id="begin" hidden><span></span>
+    <svg viewBox="0 0 50 50" aria-hidden="true"><path d="M1 25h45M25 4l21 21-21 21" fill="none" stroke="currentColor" stroke-width="4"/></svg>
+  </button>
+  <div id="message" role="status"></div>
+  <div id="caption"></div>
+  <div id="hint"></div>
+</div>
+
+<div id="echo" aria-hidden="true"></div>
+<main aria-live="polite"></main>
+<div id="preview" hidden>FICTIONAL REHEARSAL</div>
+<script>
+const main = document.querySelector('main');
+// A fresh key per document keeps a duplicate tab out of this visit.
+const display = crypto.randomUUID().replaceAll('-', '');
+let active = {}, last = 0, mode = '', chromeAccess = false, handsFree = false;
+const node = id => document.getElementById(id);
+const entry = node('entry'), begin = node('begin');
+const copy = {
+  photo:'I agree to send my selected photos to PimEyes for a face search and show my name and public findings here. Matches can be wrong.',
+  burst:'I agree to send my captured photos to PimEyes for a face search and show my name and public findings here. Matches can be wrong.',
+  report:'I agree to use my PimEyes report to research the public web and show my name and findings here. Matches can be wrong.',
+  demo:'Preview a fictional reveal. The camera stays off.',
+  'camera-demo':'Try the camera with a fictional reveal. Your photos stay on this Mac.',
+  'burst-demo':'Preview a fictional reveal with the current camera visit. Your photos stay on this Mac.'
+};
+const stages = {
+  intake:'Get ready', opening:'Getting ready', position:'Stand still', steady:'Hold still',
+  multiple:'One person at a time', face_camera:'Face the mirror', wait_clear:'Step away',
+  locked:'Frame selected', camera_error:'Camera unavailable',
+  capturing:'Hold still', busy:'Mirror in use'
+};
+// A tiled portrait drawn entirely from the same set of points on every visit.
+const tiles = document.createElementNS('http://www.w3.org/2000/svg','path');
+let grid = '';
+for(let j=-23;j<=23;j++) for(let i=-18;i<=18;i++){
+  const y=j/22, x=i/16, a=Math.abs(x), width=.97-.22*Math.max(0,y);
+  const r=(x/width)**2+y*y;
+  if(r>=1) continue;
+  const wave=(cx,cy,w,h)=>Math.exp(-(((a-cx)/w)**2+((y-cy)/h)**2));
+  const brow=wave(.4,-.19-.10*a,.29,.061);
+  const eye=wave(.4,-.08,.24,.084);
+  const nose=wave(0,.10,.09,.28)-.6*wave(.115,.22,.05,.05);
+  const mouth=wave(.08,.45-.32*a*a,.24,.042);
+  const contour=wave(.53,.12,.24,.2)+wave(0,.73,.25,.12);
+  const light=.27+.38*Math.sqrt(1-r)+.3*contour+.44*nose-.6*eye-.38*brow-.6*mouth-.22*x;
+  const size=Math.min(1.95,Math.max(.15,1.64*light+.17*Math.sin(i*27+j*13)));
+  const left=(50+i*2.18-size/2).toFixed(2), top=(62+j*2.32-size/2).toFixed(2), d=size.toFixed(2);
+  grid+='M'+left+' '+top+'h'+d+'v'+d+'h-'+d+'z';
+}
+tiles.setAttribute('d',grid); node('portrait').append(tiles);
+function intro(s) {
+  if(s.arm || s.ready) { chromeAccess=s.chrome===true; handsFree=s.handsFree===true; }
+  if(s.mode) mode=s.mode;
+  node('preview').hidden=!(s.name && mode.endsWith('demo'));
+  // Camera visits use the mirror itself as the idle surface. Keep the
+  // calibration artwork and status messages confined to diagnostic mode.
+  if(!s.ready && mode!=='local'){
+    entry.hidden=true;
+    begin.disabled=true;
+    begin.hidden=true;
+    return;
+  }
+  const idle=Boolean(s.ready), phase=stages[s.phase];
+  node('target').hidden=mode!=='local';
+  entry.hidden=!idle&&!phase;
+  entry.classList.toggle('waiting', ['opening','steady','capturing'].includes(s.phase));
+  node('message').textContent=phase||'';
+  node('message').hidden=!phase;
+  begin.hidden=!idle;
+  begin.disabled=!idle;
+  begin.firstElementChild.textContent=s.mode?.endsWith('demo')?'Rehearse':s.mode==='report'?'Read report':'Search';
+  const local=['position','steady','face_camera','locked'].includes(s.phase);
+  const caption=s.phase==='camera_error'?'Check camera access and reload the mirror.':
+    idle?copy[s.mode]+(chromeAccess?' I agree to Chrome control for this search. A later match on my full name can show these findings again during this session.':''):local?'Frames stay on this Mac.':'';
+  node('caption').hidden=!caption;
+  node('caption').textContent=caption||'';
+  node('hint').textContent=idle?'Tap or press Space':
+    s.phase==='locked'?'Step away to clear':s.visit?'Tap to stop':'';
+}
+async function post(path,data) {
+  const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},
+                                    body:JSON.stringify({...data,display})});
+  const result=await response.json();
+  if(!response.ok) throw Error(result.error || 'Try again.');
+  return result;
+}
+let started=0, arming=false, attempted=false;
+async function armCamera(){
+  if(!active.arm || arming || document.hidden || (attempted && active.phase==='camera_error')) return;
+  arming=attempted=true;
+  try { await post('/camera',{arm:active.arm,mode:active.mode}); }
+  catch(e){ if(active.arm) intro({phase:'camera_error'}); }
+  finally { arming=false; }
+}
+document.addEventListener('visibilitychange',armCamera);
+async function start(){
+  if(!active.ready && active.phase!=='selected')return;
+  begin.disabled=true; started=Date.now();
+  try {await post('/start',{mode:active.mode,ready:active.ready,id:active.visit,agreed:true,chrome:chromeAccess});}
+  catch(e){ begin.disabled=false; node('hint').textContent=e.message; }
+}
+function leave(){
+  if(!active.visit)return;
+  const id=active.visit;
+  render({});
+  post('/leave',{id}).catch(()=>{});
+}
+begin.addEventListener('click',e=>{ e.stopPropagation(); start(); });
+document.addEventListener('click',()=>{
+  // A tap on a dark screen must never submit a photo.
+  if(handsFree && !active.name)return;
+  if(active.visit && active.phase!=='selected' && Date.now()-started>850) leave();
+});
+addEventListener('keydown',e=>{
+  if(e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey)return;
+  if(e.key==='Escape')leave();
+  if(handsFree)return;
+  if(e.code==='Space'||e.key==='Enter'){
+    e.preventDefault();
+    if(active.phase==='selected'){
+      // Only the labeled participant switch (Space) starts a live search.
+      if(e.code==='Space') start();
+    }
+    else if(active.ready) start();
+    else if(active.visit && Date.now()-started>850) leave();
+  }
+});
+
+function fit(resize=true) {
+  const area = main.querySelector('section');
+  if (!area) return;
+  if(resize){
+    const title = main.querySelector('h1');
+    title.style.fontSize = '';
+    // Allow natural wrapping only when the full name exceeds the usable width.
+    // Shrink only extremely long words or titles taller than two ordinary lines.
+    while ((title.offsetHeight > innerHeight*.4 || title.scrollWidth > title.clientWidth+1) &&
+           parseFloat(getComputedStyle(title).fontSize)>20)
+      title.style.fontSize = (parseFloat(getComputedStyle(title).fontSize)*.94)+'px';
+    const start=title.offsetTop+title.offsetHeight+innerHeight*.027;
+    area.style.top=start+'px';
+    node('echo').style.bottom=(innerHeight-start+innerHeight*.015)+'px';
+  }
+  // Measure from the newest end, including when an entire history arrives at once.
+  let height=0, faded=[];
+  const maxHeight=area.clientHeight;
+  for(let i=area.childElementCount-1;i>=0;i--){
+    const p=area.children[i];
+    if(height<maxHeight){
+      p.hidden=false;
+      height+=p.offsetHeight;
+    } else {
+      p.hidden=true;
+      if(faded.length<8)faded.push(p.textContent);
+    }
+  }
+  node('echo').textContent=faded.join('\n');
+}
+let titleReady=false, lineQueued=false;
+let paintedVisit, paintToken=0;
+function paintData() {
+  return active.revision ? {id:active.visit,revision:active.revision} : {id:active.visit};
+}
+function acknowledgeName(){
+  const token=++paintToken, id=active.visit, title=main.querySelector('h1');
+  const identity=id+'/'+(active.revision||0);
+  titleReady=false;
+  if(document.hidden || !title || !id) return;
+  // The first frame schedules the title. The next gives the browser a paint
+  // opportunity before the server measures the round trip.
+  requestAnimationFrame(()=>requestAnimationFrame(()=>{
+    if(token!==paintToken || document.hidden || active.visit!==id ||
+       title!==main.querySelector('h1') || title.textContent!==active.name) return;
+    titleReady=true;
+    scheduleLine();
+    if(paintedVisit===identity) return;
+    paintedVisit=identity;
+    post('/painted',paintData()).catch(()=>{
+      if(paintedVisit===identity) paintedVisit=undefined;
+    });
+    const area=main.querySelector('section');
+    for(let i=0;i<active.flash && i<area.childElementCount;i++){
+      if(!area.children[i].hidden) post('/painted',{...paintData(),line:i}).catch(()=>{});
+    }
+  }));
+}
+document.addEventListener('visibilitychange',acknowledgeName);
+function scheduleLine(){
+  if(!titleReady || lineQueued || document.hidden || !active.name ||
+     main.lastElementChild.childElementCount>=active.facts.length) return;
+  lineQueued=true;
+  requestAnimationFrame(revealLine);
+}
+function revealLine() {
+  lineQueued=false;
+  const area=main.querySelector('section');
+  if(!titleReady || document.hidden || !area || !active.name) return;
+  const i=area.childElementCount;
+  if(i>=active.facts.length) return;
+  const p=document.createElement('p');
+  p.textContent=active.facts[i];
+  area.append(p);
+  fit(false);
+  if(i>0 && area.animate && !matchMedia('(prefers-reduced-motion:reduce)').matches){
+    const offset=p.offsetHeight;
+    for(let j=i;j>=0 && !area.children[j].hidden;j--){
+      const line=area.children[j];
+      for(const animation of line.getAnimations())animation.cancel();
+      line.animate([{transform:'translateY(-'+offset+'px)'},{transform:'translateY(0)'}],
+                   {duration:150,easing:'cubic-bezier(.12,.78,.26,1)'});
+    }
+  }
+  const id=active.visit, token=paintToken;
+  requestAnimationFrame(()=>{
+    if(token===paintToken && !document.hidden && !p.hidden && active.visit===id &&
+       main.querySelector('section')===area && area.children[i]===p &&
+       active.facts[i]===p.textContent) post('/painted',{...paintData(),line:i}).catch(()=>{});
+  });
+  scheduleLine();
+}
+function render(next) {
+  intro(next);
+  if (!next.name) {
+    ++paintToken;
+    node('echo').textContent='';
+    main.replaceChildren();
+    active=next;
+    titleReady=false;
+    return;
+  }
+  const newTitle=active.visit !== next.visit || active.name !== next.name ||
+                 active.revision !== next.revision;
+  if (newTitle) {
+    const name = document.createElement('h1');
+    name.textContent = next.name;
+    if(active.name && active.visit===next.visit) name.className='corrected';
+    main.replaceChildren(name, document.createElement('section'));
+    if(next.flash) main.lastElementChild.className='returning';
+    for(let i=0;i<next.flash && i<next.facts.length;i++){
+      const p=document.createElement('p');
+      p.textContent=next.facts[i];
+      main.lastElementChild.append(p);
+    }
+  }
+  const area = main.lastElementChild;
+  let common=0;
+  while (common<area.childElementCount && area.children[common].textContent===next.facts[common]) common++;
+  while (area.childElementCount>common) area.lastElementChild.remove();
+  active = next;
+  fit(newTitle);
+  if(newTitle) acknowledgeName();
+  scheduleLine();
+}
+const events = new EventSource('/events?display='+display);
+events.onmessage = e => {
+  last = Date.now();
+  const data = JSON.parse(e.data);
+  if (JSON.stringify(active) !== JSON.stringify(data)) render(data);
+  if(data.arm) armCamera();
+};
+events.onerror = () => render({});
+setInterval(() => { if (Date.now() - last > 3000) render({}); }, 500);
+addEventListener('resize',fit);
+</script>
+</html>

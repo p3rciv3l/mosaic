@@ -1,0 +1,349 @@
+"""Pair one iPad with Mosaic over Wi-Fi. Only fictional rehearsals are available."""
+
+import argparse
+import asyncio
+import base64
+from contextlib import suppress
+import hashlib
+import ipaddress
+import json
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import threading
+import time
+
+from aiohttp import web
+from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, MediaStreamError
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import qrcode
+from qrcode.image.svg import SvgPathImage
+
+from mirror_reveal import Installation, background, settings
+
+SITE = 'https://p3rciv3l.github.io/mosaic/'
+PORT = 8879
+STATIC = Path(__file__).resolve().with_name('static')
+PAIR_TTL = 15 * 60
+
+
+def wifi_address():
+    """Ask macOS for the Wi-Fi hardware port, even if a VPN owns the default route."""
+    ports = subprocess.check_output(['networksetup', '-listallhardwareports'], text=True)
+    for block in ports.split('\n\n'):
+        if 'Hardware Port: Wi-Fi' in block:
+            device = block.split('Device: ')[1].splitlines()[0]
+            return subprocess.check_output(['ipconfig', 'getifaddr', device], text=True).strip()
+    raise ValueError('Wi-Fi address unavailable')
+
+
+def code_for(host):
+    # Four IPv4 bytes plus 11 random bytes fit in 24 base32 characters.
+    return base64.b32encode(socket.inet_aton(host) + secrets.token_bytes(11)).decode()
+
+
+def cipher(code):
+    return AESGCM(hashlib.sha256(('mosaic-v1/' + code).encode()).digest())
+
+
+def seal(code, message, kind):
+    nonce = secrets.token_bytes(12)
+    data = nonce + cipher(code).encrypt(nonce, message.encode(), kind)
+    return base64.urlsafe_b64encode(data).decode()
+
+
+def unseal(code, text, kind):
+    raw = base64.b64decode(text, altchars=b'-_', validate=True)
+    if len(raw) < 29:
+        raise ValueError('Short pairing message')
+    return cipher(code).decrypt(raw[:12], raw[12:], kind).decode()
+
+
+class WirelessFrames:
+    """One slot between the asynchronous decoder and the blocking detector."""
+
+    def __init__(self):
+        self.origin = time.monotonic()
+        self.condition = threading.Condition()
+        self.slot = None
+        self.closed = False
+        self.received = self.overwritten = 0
+        self.size = ''
+
+    def push(self, frame):
+        with self.condition:
+            if self.closed:
+                return
+            self.size = f'{frame.shape[1]} × {frame.shape[0]}'
+            self.overwritten += self.slot is not None
+            self.received += 1
+            self.slot = time.monotonic() - self.origin, frame
+            self.condition.notify()
+
+    def read(self, timeout=3):
+        with self.condition:
+            self.condition.wait_for(lambda: self.closed or self.slot is not None, timeout)
+            if self.closed or self.slot is None:
+                raise RuntimeError('Wireless feed ended')
+            result, self.slot = self.slot, None
+            return result
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.slot = None
+            self.condition.notify_all()
+
+
+class Rehearsal:
+    """One peer, camera, display owner and visit history per pairing."""
+
+    def __init__(self, diagnostic=False):
+        args = settings(['--source', 'ipad'] + (['--select-only'] if diagnostic else []))
+        self.frames = args.source = WirelessFrames()
+        self.app = Installation(args)
+        self.display = secrets.token_hex(16)
+        self.peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        self.channel = None
+        self.video = None
+        self.done = asyncio.Event()
+        self.last_ping = self.created = time.monotonic()
+        self.started = False
+        self.status = 'Connecting'
+        self.peer.on('datachannel', self.on_channel)
+        self.peer.on('track', self.on_track)
+
+        @self.peer.on('connectionstatechange')
+        def state():
+            if self.peer.connectionState in ('failed', 'closed'):
+                self.done.set()
+
+    def on_track(self, track):
+        if track.kind != 'video' or self.video is not None:
+            self.done.set()
+            return
+        self.video = asyncio.create_task(self.receive(track))
+
+    async def receive(self, track):
+        try:
+            while not self.done.is_set():
+                frame = await track.recv()
+                if frame.width * frame.height > 1920 * 1080:
+                    break
+                self.frames.push(frame.to_ndarray(format='bgr24'))
+        except MediaStreamError:
+            pass
+        finally:
+            self.done.set()
+
+    def on_channel(self, channel):
+        if channel.label != 'mosaic' or self.channel is not None:
+            self.done.set()
+            return
+        self.channel = channel
+        channel.on('close', self.done.set)
+        channel.on('message', self.message)
+
+    def message(self, raw):
+        if not isinstance(raw, str) or len(raw) > 1024:
+            return
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return
+            action = data.get('action')
+            with self.app.lock:
+                if action == 'ping':
+                    self.last_ping = self.app.last_display = time.monotonic()
+                elif action == 'stop':
+                    self.done.set()
+                elif action == 'painted':
+                    self.app.painted(data, self.display)
+                elif action == 'leave':
+                    run = self.app.current
+                    if run and run.id == data.get('id') and self.app.owner == self.display:
+                        self.app.end(run)
+        except (ValueError, TypeError):
+            # Ignore stale acknowledgments from a previous visit.
+            pass
+
+    async def answer(self, offer):
+        await self.peer.setRemoteDescription(RTCSessionDescription(sdp=offer, type='offer'))
+        if self.video is None or self.done.is_set():
+            raise ValueError('Expected one video track')
+        await self.peer.setLocalDescription(await self.peer.createAnswer())
+        return self.peer.localDescription.sdp
+
+    async def run(self):
+        app = self.app
+        previous, heartbeat = None, 0
+        while not self.done.is_set():
+            now = time.monotonic()
+            ch = self.channel
+            if not self.started:
+                if now - self.created > 25:
+                    return
+                if not (ch and ch.readyState == 'open' and self.frames.received):
+                    await asyncio.sleep(.05)
+                    continue
+                self.last_ping = now
+                with app.lock:
+                    app.displays[self.display] = ch
+                    app.arm(app.idle(), self.display)
+                background(app.watch)
+                self.started = True
+                print(f'Connected · {self.frames.size} · {app.args.mode}', flush=True)
+            if now - self.last_ping > 4 or ch.readyState != 'open' or ch.bufferedAmount > 65536:
+                return
+            with app.lock:
+                if app.camera_stop is None:
+                    return
+                run = app.current
+                view = run.screen() if run else app.idle()
+                view['mode'] = app.args.mode
+                self.status = 'Fictional reveal' if view.get('name') else view.get('phase', 'Connected')
+            if previous != view or now >= heartbeat:
+                ch.send(json.dumps(view))
+                if run and view.get('facts') and previous != view:
+                    run.sent(view['facts'], view.get('revision', 0))
+                previous, heartbeat = view, now + 1
+            await asyncio.sleep(.025)
+
+    async def close(self):
+        self.done.set()
+        self.app.close()
+        self.frames.close()
+        self.app.displays.clear()
+        if self.video:
+            self.video.cancel()
+            with suppress(asyncio.CancelledError, MediaStreamError):
+                await self.video
+        await self.peer.close()
+
+
+class Station:
+    def __init__(self, host, diagnostic=False):
+        self.host = host
+        self.diagnostic = diagnostic
+        self.visit = self.task = None
+        self.rotate()
+
+    def rotate(self):
+        self.code = code_for(self.host)
+        self.expiry = time.monotonic() + PAIR_TTL
+        self.stamp = secrets.token_hex(8)
+
+    async def pairing(self, request):
+        if request.headers.get('Host') != f'{self.host}:{PORT}':
+            raise web.HTTPForbidden()
+        if request.method == 'GET':
+            return web.Response(text=(STATIC / 'pair.html').read_text(), content_type='text/html')
+        if request.headers.get('Origin') != f'http://{self.host}:{PORT}':
+            raise web.HTTPForbidden()
+        raw = await request.text()
+        if self.visit is not None or time.monotonic() >= self.expiry:
+            raise web.HTTPConflict()
+        code = self.code
+        try:
+            offer = unseal(code, raw, b'offer')
+        except (ValueError, InvalidTag):
+            raise web.HTTPForbidden() from None
+        visit = self.visit = Rehearsal(self.diagnostic)
+        self.rotate()  # an old offer cannot be replayed, even after a disconnect
+        try:
+            answer = await asyncio.wait_for(visit.answer(offer), 12)
+        except BaseException:
+            await self.finish(visit)
+            raise
+        self.task = asyncio.create_task(self.serve(visit))
+        return web.Response(text=seal(code, answer, b'answer'))
+
+    async def serve(self, visit):
+        try:
+            await visit.run()
+        finally:
+            await self.finish(visit)
+
+    async def finish(self, visit):
+        await visit.close()
+        self.visit = self.task = None
+        self.rotate()
+        print('Disconnected · scan the new code to reconnect.', flush=True)
+
+    async def shutdown(self, app):
+        if self.visit:
+            self.visit.done.set()
+        if self.task:
+            await self.task
+
+    async def operator(self, request):
+        if request.headers.get('Host') != f'127.0.0.1:{PORT}' or request.remote != '127.0.0.1':
+            raise web.HTTPForbidden()
+        if not self.visit and time.monotonic() >= self.expiry:
+            self.rotate()
+        if request.path == '/':
+            return web.Response(text=(STATIC / 'wireless.html').read_text(), content_type='text/html')
+        if request.path == '/qr':
+            if self.visit:
+                raise web.HTTPConflict()
+            img = qrcode.make(SITE + '#' + self.code, image_factory=SvgPathImage)
+            return web.Response(body=img.to_string(), content_type='image/svg+xml')
+        if self.visit:
+            frames = self.visit.frames
+            return web.json_response(dict(status=self.visit.status, size=frames.size,
+                                          count=frames.received, skipped=frames.overwritten))
+        return web.json_response(dict(code=self.code, stamp=self.stamp, site=SITE))
+
+
+@web.middleware
+async def no_cache(request, handler):
+    response = await handler(request)
+    response.headers.update({'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+                             'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff'})
+    return response
+
+
+async def serve(host, diagnostic, launch):
+    station = Station(host, diagnostic)
+    local = web.Application(middlewares=[no_cache])
+    for path in ('/', '/qr', '/status'):
+        local.router.add_get(path, station.operator)
+    lan = web.Application(middlewares=[no_cache], client_max_size=32768)
+    lan.router.add_get('/pair', station.pairing)
+    lan.router.add_post('/pair', station.pairing)
+    lan.on_shutdown.append(station.shutdown)
+    runners = []
+    try:
+        for app, addr in ((local, '127.0.0.1'), (lan, host)):
+            runner = web.AppRunner(app, access_log=None)
+            runners.append(runner)
+            await runner.setup()
+            await web.TCPSite(runner, addr, PORT).start()
+        url = f'http://127.0.0.1:{PORT}/'
+        print(f'Wireless rehearsal · open {url} on this Mac for the QR code. Ctrl+C stops.', flush=True)
+        if launch:
+            subprocess.run(['open', '-a', 'Google Chrome', url], check=True)
+        await asyncio.Event().wait()
+    finally:
+        for runner in reversed(runners):
+            await runner.cleanup()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--open', action='store_true', help='Show the QR code in regular Chrome')
+    parser.add_argument('--address', help='Mac Wi-Fi IPv4 address, automatically detected by default')
+    parser.add_argument('--select-only', action='store_true', help='Show camera diagnostics instead of a reveal')
+    options = parser.parse_args()
+    settings(['--source', 'ipad'])  # check both local detectors before offering a code
+    try:
+        ip = ipaddress.IPv4Address(options.address or wifi_address())
+        if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+            raise ValueError('Choose your Mac Wi-Fi address')
+        asyncio.run(serve(str(ip), options.select_only, options.open))
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f'Check Wi-Fi and port {PORT}. {exc}') from None

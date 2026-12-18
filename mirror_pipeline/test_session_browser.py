@@ -1,0 +1,246 @@
+"""Synthetic visits and mocked CDP. Never contact a browser or a site."""
+
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+import mirror_playwright as driver
+from mirror_queue import sha256_image
+from reveal_codex import JobError
+from reveal_research import Visit
+
+
+class SessionBrowserTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.downloads = Path(folder.name).resolve()
+        self.shutdown = threading.Event()
+        engine = self.mock('sync_playwright').return_value.start.return_value
+        self.engine = engine
+        self.connect = engine.chromium.connect_over_cdp
+        self.browser = self.connect.return_value
+        self.browser.is_connected.return_value = True
+        self.context = Mock()
+        self.browser.contexts = [self.context]
+        self.other = Mock()
+        self.page = self.context.new_page.return_value
+        self.context.pages = [self.other, self.page]
+        self.page.is_closed.return_value = False
+        self.page.url = 'about:blank'
+        self.page.evaluate.return_value = 'Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36'
+        self.page.goto.side_effect = lambda url, **kwargs: setattr(self.page, 'url', url)
+        self.field = self.page.locator.return_value
+        self.field.count.return_value = 1
+        self.field.input_value.return_value = ''
+        self.prompts = [Mock() for _ in range(3)]
+        for prompt in self.prompts:
+            prompt.count.return_value = 0
+        self.mock('access_prompts', return_value=self.prompts)
+        self.mock('decline_cookies', return_value=False)
+        self.mock('control').return_value.count.return_value = 0
+        self.search = self.mock('run_search', return_value=driver.result('no_match'))
+        self.session = driver.SessionBrowser(self.downloads)
+        self.addCleanup(self.session.close)
+
+    def mock(self, attr, **kwargs):
+        p = patch.object(driver, attr, **kwargs)
+        self.addCleanup(p.stop)
+        return p.start()
+
+    def visit(self):
+        run = Visit()
+        run.consent = dict(search=True, publicReveal=True, chrome=True)
+        run.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(run.scratch.cleanup)
+        photo = Path(run.scratch.name).resolve() / 'frame-01.jpg'
+        photo.write_bytes(b'\xff\xd8\xffsynthetic\xff\xd9')
+        run.photos, run.hashes = [photo], [sha256_image(photo)]
+        return run
+
+    def test_one_connection_one_owned_tab_and_fresh_home_per_visit(self):
+        self.session.prepare(self.shutdown)
+        attempts = []
+
+        def submit(page, run, photo, report, stop, *, validate):
+            self.assertIs(page, self.page)
+            self.assertEqual(page.url, driver.HOME)
+            self.assertEqual(photo, run.photos[0])
+            self.assertEqual(report, self.downloads / f'mirror-{run.id}.pdf')
+            self.assertIs(stop, run.cancel)
+            validate(page)
+            page.url = driver.HOME + '/results'
+            attempts.append(threading.get_ident())
+            return driver.result('no_match')
+
+        self.search.side_effect = submit
+        for _ in range(2):
+            run = self.visit()
+            self.assertEqual(self.session.search(run)['status'], 'no_match')
+            with self.assertRaises(JobError):
+                self.session.search(run)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(set(attempts)), 1)
+        self.assertNotEqual(attempts[0], threading.get_ident())
+        self.session.close()
+        self.session.close()
+        self.connect.assert_called_once()
+        self.assertEqual(self.connect.call_args.args, ('http://127.0.0.1:9222',))
+        self.assertIs(self.connect.call_args.kwargs['no_defaults'], True)
+        self.context.new_page.assert_called_once_with()
+        self.assertEqual(sum(c.args == (driver.HOME,) for c in self.page.goto.call_args_list), 2)
+        self.page.close.assert_called_once()
+        self.engine.stop.assert_called_once()
+        self.browser.close.assert_not_called()
+        self.context.close.assert_not_called()
+        self.assertEqual(self.other.mock_calls, [])
+
+    def test_requires_exact_grant_and_bound_single_photo(self):
+        self.session.prepare(self.shutdown)
+        for key in ('chrome', 'publicReveal', 'search'):
+            run = self.visit()
+            del run.consent[key]
+            with self.assertRaises(JobError):
+                self.session.search(run)
+        for mutate in (lambda run: run.consent.update(search=1),
+                       lambda run: run.photos.append(run.photos[0]),
+                       lambda run: run.hashes.clear(),
+                       lambda run: setattr(run, 'hashes', None),
+                       lambda run: run.timings.update(browserReady=.2),
+                       lambda run: run.photos[0].with_name('report.part').touch(),
+                       lambda run: run.photos[0].write_bytes(b'\xff\xd8\xffother\xff\xd9'),
+                       lambda run: run.cancel.set(),
+                       lambda run: run.hide_for_absence(True),
+                       lambda run: setattr(run, 'id', '../unsafe'),
+                       lambda run: setattr(run, 'scratch', None),
+                       lambda run: (self.downloads / f'mirror-{run.id}.pdf').touch()):
+            run = self.visit()
+            mutate(run)
+            with self.assertRaises(JobError):
+                self.session.search(run)
+        self.search.assert_not_called()
+
+    def test_concurrent_second_attempt_is_not_queued(self):
+        self.session.prepare(self.shutdown)
+        active, release = threading.Event(), threading.Event()
+
+        def block(*args, **kwargs):
+            active.set()
+            self.assertTrue(release.wait(2))
+            return driver.result('no_match')
+
+        self.search.side_effect = block
+        run = self.visit()
+        outcomes = []
+        worker = threading.Thread(target=lambda: outcomes.append(self.session.search(run)))
+        worker.start()
+        try:
+            self.assertTrue(active.wait(2))
+            with self.assertRaises(JobError):
+                self.session.search(self.visit())
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertEqual(outcomes, [driver.result('no_match')])
+        self.search.assert_called_once()
+
+    def test_interruption_after_selection_consumes_the_visit(self):
+        self.session.prepare(self.shutdown)
+        run = self.visit()
+
+        def submit(page, visit, *args, validate):
+            visit.cancel.set()
+            validate(page)
+            self.fail('Cancelled visit continued.')
+
+        self.search.side_effect = submit
+        with self.assertRaises(JobError):
+            self.session.search(run)
+        self.assertEqual(self.page.url, 'about:blank')
+        run.cancel.clear()
+        with self.assertRaises(JobError):
+            self.session.search(run)
+        self.search.assert_called_once()
+
+    def test_cancel_and_ambiguous_outcome_consume_the_visit_id(self):
+        self.session.prepare(self.shutdown)
+        run = self.visit()
+        self.search.side_effect = JobError('Interrupted')
+        with self.assertRaises(JobError):
+            self.session.search(run)
+        duplicate = self.visit()
+        duplicate.id = run.id
+        with self.assertRaises(JobError):
+            self.session.search(duplicate)
+        self.search.assert_called_once()
+        self.search.side_effect = None
+        self.assertEqual(self.session.search(self.visit())['status'], 'no_match')
+
+    def test_guard_rechecks_consent_immediately_before_upload(self):
+        self.session.prepare(self.shutdown)
+
+        def submit(page, run, *args, validate):
+            run.consent['search'] = False
+            validate(page)
+            self.fail('Revoked grant was accepted')
+
+        self.search.side_effect = submit
+        with self.assertRaises(JobError):
+            self.session.search(self.visit())
+
+    def test_existing_or_redirected_tab_is_never_taken_over(self):
+        self.session.prepare(self.shutdown)
+        self.page.url = 'https://unrelated.invalid/'
+        with self.assertRaises(JobError):
+            self.session.search(self.visit())
+        self.session.close()
+        self.search.assert_not_called()
+        self.page.close.assert_not_called()
+        self.page.goto.assert_called_once()
+        self.engine.stop.assert_called_once()
+
+    def test_last_tab_is_never_closed(self):
+        self.session.prepare(self.shutdown)
+        self.context.pages = [self.page]
+        self.session.close()
+        self.page.close.assert_not_called()
+        self.assertEqual(self.page.url, 'about:blank')
+
+    def test_multiple_contexts_do_not_open_a_tab(self):
+        self.browser.contexts.append(Mock())
+        with self.assertRaises(JobError):
+            self.session.prepare(self.shutdown)
+        self.context.new_page.assert_not_called()
+        self.browser.close.assert_not_called()
+        self.context.close.assert_not_called()
+
+    def test_ambiguous_field_stops_before_upload(self):
+        self.session.prepare(self.shutdown)
+        self.field.count.return_value = 2
+        with self.assertRaises(JobError):
+            self.session.search(self.visit())
+        self.search.assert_not_called()
+
+    def test_login_verification_and_site_errors_stop_before_upload(self):
+        self.session.prepare(self.shutdown)
+        for prompt in self.prompts:
+            prompt.count.return_value = 1
+            with self.assertRaises(JobError):
+                self.session.search(self.visit())
+            prompt.count.return_value = 0
+        self.search.assert_not_called()
+
+    def test_headless_session_is_rejected(self):
+        self.page.evaluate.return_value = 'Mozilla/5.0 HeadlessChrome/150.0.0.0 Safari/537.36'
+        with self.assertRaises(JobError):
+            self.session.prepare(self.shutdown)
+        self.search.assert_not_called()
+
+    def test_shutdown_blocks_further_searches(self):
+        self.session.prepare(self.shutdown)
+        self.shutdown.set()
+        with self.assertRaises(JobError):
+            self.session.search(self.visit())
+        self.search.assert_not_called()

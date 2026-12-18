@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Mosaic · Fictional preview · Space replays · L toggles lines · C corrects · R returns</title>
+<style>
+* { box-sizing:border-box }
+html,body { background:#000; color:#fff; margin:0; overflow:hidden; height:100%; cursor:none }
+body { font-family:Helvetica,"Helvetica Neue",Arial,sans-serif; font-kerning:normal;
+       -webkit-font-smoothing:antialiased; user-select:none }
+main { --left:5.7vw; --top:8.2vh; --title:min(14vw,18vh); --line:min(3.2vw,5.35vh);
+       --leading:.88; --rows:1; --start:calc(var(--top) + var(--rows)*var(--leading)*var(--title) + 2.7vh);
+       position:absolute; inset:0; overflow:hidden; isolation:isolate }
+main.stacked { --rows:2 }
+h1,p { letter-spacing:-.062em; margin:0 }
+h1 { position:absolute; z-index:2; top:var(--top); left:calc(var(--left) - .058em);
+     right:3vw; font-size:var(--title); font-weight:700; line-height:var(--leading) }
+main.stacked h1 { white-space:pre-line }
+#after { color:white }
+#beam { position:absolute; top:var(--top); width:.24vw; height:calc(var(--title)*var(--rows)*var(--leading));
+        background:#fff; box-shadow:0 0 .8vw white; z-index:3 }
+section { position:absolute; inset:0; color:#ff191b;
+          mask-image:linear-gradient(#0000,#0003 9%,#0002 calc(var(--start) - 4vh),#000 var(--start),#000 75%,#0000 101%) }
+#flow { position:absolute; top:var(--start); width:100%; left:0; padding:0 var(--left) }
+p { font-size:var(--line); font-weight:400; line-height:1.02; text-wrap:pretty }
+#stack { clip-path:inset(0) }
+#echo { position:absolute; left:var(--left); right:var(--left); bottom:100%; opacity:.56; margin-bottom:.5em }
+@media (orientation:portrait) {
+  main { --title:15.5vw; --line:min(5.4vw,3.45vh); --top:8vh }
+}
+</style>
+<main aria-label="Fictional preview">
+  <section><div id="flow"><div id="echo"></div><div id="stack"></div></div></section>
+  <h1 id="before"></h1><h1 id="after"></h1><div id="beam" hidden></div>
+</main>
+<script>
+// All content is fictional. The preview's time skips from departure to the end
+// of the absence grace period. It never calls the installation or a service.
+const first = [
+  'Printed an atlas of streets erased from the city map.',
+  'Bound the first edition by hand.',
+  'Ran a print shop out of a converted bus.',
+  'Printed the bus route on the back of every ticket.',
+  'Made a typeface from letters on boarded-up storefronts.',
+  'Called the series Open Late.',
+  'Rebuilt a press from a bicycle and a pasta roller.',
+  'Gave a workshop on printing without electricity.',
+  'Published a field guide to painted shop signs.',
+  'Made the cover from a folded street map.',
+  'Exhibited the original plates alongside the prints.',
+  'Printed 300 copies in a single afternoon.',
+  'Sent a portable press on a six-city tour.'
+];
+const second = [
+  'Built a harp that plays when it rains.',
+  'Strung it with 42 lengths of piano wire.',
+  'Mounted the first version on a rooftop.',
+  'Tuned each string to a different size of raindrop.',
+  'Made a second instrument from an old fire escape.',
+  'Recorded the sound of 47 bridges at dawn.',
+  'Released the recordings on a double cassette.',
+  'Cut the first track to the length of a river crossing.',
+  'Performed inside an empty water tower.',
+  'Scored a film without using a single instrument.',
+  'Recorded the entire score in a disused swimming pool.',
+  'Played the premiere through underwater speakers.',
+  'Built a listening room for one person at a time.',
+  'Made the walls from 600 sheets of tracing paper.',
+  'Taught a workshop on making microphones by hand.',
+  'Used contact microphones to record melting ice.',
+  'Pressed the recording onto a translucent record.',
+  'Called the piece A Slow Disappearance.',
+  'Turned a tide chart into a score for strings.',
+  'Conducted the performance from the end of a pier.',
+  'Installed a radio station in a pedestrian tunnel.',
+  'Broadcast the sound of the river overhead.',
+  'Produced an audio map of the city after midnight.',
+  'Built a playback device powered by a hand crank.',
+  'Played a 12-hour set with a rotating cast of musicians.',
+  'Published the score as a deck of cards.',
+  'Recorded a choir on opposite banks of a canal.',
+  'Composed a duet for two freight elevators.',
+  'Turned an abandoned lift shaft into a resonator.',
+  'Built a wind organ from salvaged drainpipes.',
+  'Tuned it to the prevailing wind along the coast.',
+  'Premiered the piece during a storm.',
+  'Archived each performance on a single loop of tape.',
+  'Designed the sleeves with a local print collective.',
+  'Performed a silent encore using only reflected light.',
+  'Published a booklet of instructions for listening.'
+];
+const get=id=>document.getElementById(id);
+const a=get('before'), b=get('after'), beam=get('beam'), stack=get('stack'), echo=get('echo');
+const clamp=x=>Math.min(1,Math.max(0,x));
+function lines(texts){
+  return texts.map(text=>{const p=document.createElement('p');p.textContent=text;return p});
+}
+let state='';
+function draw(t){
+  const current=t<650 || (t>=11900 && t<13200) ? 0 : t<5300 ? 1 : t<11900 ? 2 : 3;
+  const data=current===1?first:second;
+  const delta=t-[0,900,5650,13750][current];
+  const interval=current===1?325:current===2?268:245;
+  const prior=current===3?24:0;
+  const count=current?Math.min(data.length,prior+Math.max(0,Math.floor(delta/interval)+1)):0;
+  const next=current+'/'+count;
+  if(next!==state){
+    state=next;
+    const visible=data.slice(0,count).reverse();
+    stack.replaceChildren(...lines(visible));
+    const limit=innerHeight-stack.parentElement.offsetTop;
+    const firstOffscreen=Array.from(stack.children).findIndex(p=>p.offsetTop>=limit);
+    echo.replaceChildren(...lines(firstOffscreen===-1?[]:visible.slice(firstOffscreen,firstOffscreen+8)));
+    a.textContent=current===1 || (current===2 && t<5680)?'Mara\nVale':'';
+    b.textContent=current>=2?'Alma\nReed':'';
+  }
+  const cut=clamp((t-5300)/380);
+  const wipe=100*(1-Math.pow(1-cut,3));
+  a.style.clipPath='inset(0 0 0 '+wipe+'%)';
+  b.style.clipPath='inset(0 '+(100-wipe)+'% 0 0)';
+  beam.hidden=cut===0||cut===1;
+  beam.style.left=(5.3+.917*wipe)+'vw';
+  beam.style.opacity=1-cut;
+  // Restore in a single frame, then drop each new line at the head of the stack.
+  const burst=current===3?1-clamp((t-13200)/390):0;
+  stack.style.filter=burst?'brightness('+(1+burst*1.6)+')':'';
+  if(!count)return;
+  const p=stack.firstElementChild;
+  const progress=delta>=0 && count===prior+Math.floor(delta/interval)+1 ?
+    clamp((delta%interval)/Math.min(160,interval)) : 1;
+  stack.style.transform="translateY("+(-p.offsetHeight*(1-progress)**3)+"px)";
+  stack.style.clipPath="inset("+(p.offsetHeight*(1-progress)**3)+"px 0 0)";
+  p.style.opacity=clamp(progress*2);
+}
+let origin=performance.now();
+function seek(ms){origin=performance.now()-ms;draw(ms)}
+function tick(now){if(now-origin<=17500)draw(now-origin);requestAnimationFrame(tick)}
+addEventListener('resize',()=>{state='';draw(Math.min(performance.now()-origin,17500))});
+addEventListener('keydown',e=>{
+  if(e.code==='Space'){e.preventDefault();seek(0)}
+  if(e.code==='KeyC')seek(4550);
+  if(e.code==='KeyR')seek(11400);
+  if(e.code==='KeyL'){
+    document.querySelector('main').classList.toggle('stacked');
+    state='';
+    draw(Math.min(performance.now()-origin,17500));
+  }
+});
+addEventListener('click',()=>seek(0));
+requestAnimationFrame(tick);
+</script>
+</html>

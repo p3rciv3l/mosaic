@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Mosaic · Pairing</title>
+<style>
+body{margin:0;background:#0b0b0b;color:#fafafa;min-height:100dvh;display:grid;place-items:center;font:500 21px/1.3 Helvetica,Arial,sans-serif;letter-spacing:-.04em}
+p{max-width:26em;margin:8vw}
+</style>
+<p>Connecting to your Mac…</p>
+<script>
+(async()=>{
+  // A separate, same-origin tab forwards only encrypted WebRTC descriptions.
+  // HTTPS pages cannot fetch an HTTP address on the LAN directly in Safari.
+  const payload=location.hash.slice(1);
+  history.replaceState(null,'','/pair');
+  const target='https://p3rciv3l.github.io';
+  const status=document.querySelector('p');
+  if(!window.opener || !payload){
+    status.textContent='Return to Mosaic in Safari and allow pop-ups to connect.';
+    return;
+  }
+  try {
+    const response=await fetch('/pair',{method:'POST',body:payload});
+    if(!response.ok)throw Error();
+    window.opener.postMessage({answer:await response.text()},target);
+    status.textContent='Connected. Return to the Mosaic tab.';
+  }catch{
+    window.opener.postMessage({failed:true},target);
+    status.textContent='Return to Mosaic and scan the latest code on the Mac.';
+  }
+  setTimeout(()=>window.close(),120);
+})();
+</script>
+</html>

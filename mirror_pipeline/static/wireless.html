@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mosaic · Wireless rehearsal</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b0b0b;color:#fafafa;font:18px/1.32 Helvetica,Arial,sans-serif;letter-spacing:-.035em}
+main{min-height:100dvh;display:grid;align-content:center;margin:auto;max-width:960px;padding:6vw}
+header{display:flex;justify-content:space-between;border-bottom:1px solid #414141;padding:0 0 16px;align-items:baseline}
+b{font-size:26px;letter-spacing:-.07em}
+small{font:12px ui-monospace,monospace;letter-spacing:.065em;text-transform:uppercase;color:#ff544a}
+h1{font-size:clamp(44px,6vw,86px);line-height:.94;letter-spacing:-.075em;margin:0}
+section{display:grid;grid-template-columns:1.2fr 1fr;gap:6vw;align-items:center;margin:6vh 0}
+img{width:100%;aspect-ratio:1;background:white;border-radius:8px}
+p{color:#bbb;max-width:30ch;margin:1.4em 0 0}
+a{color:white;text-underline-offset:.18em}
+footer{border-top:1px solid #414141;padding-top:18px;color:#bbb;font-size:15px}
+code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:white;letter-spacing:.03em;margin-top:14px;user-select:all}
+[hidden]{display:none}
+@media(max-width:680px){section{grid-template-columns:1fr;margin:4vh 0}img{max-width:280px;grid-row:1}p{max-width:100%}}
+</style>
+<main>
+<header><b>Mosaic</b><small>Wireless rehearsal</small></header>
+<section id="pair" hidden>
+<div><h1>Scan with<br>your iPad</h1>
+<p>Open the QR code in Safari on the same Wi-Fi. Allow camera access, then tap Connect.</p>
+<p>Or enter this code at <a id="site" target="_blank" rel="noreferrer">the iPad site</a></p><code></code></div>
+<img alt="Mosaic iPad pairing code">
+</section>
+<section id="live" hidden><h1 id="phase"></h1><div><small id="resolution"></small><p id="counts"></p></div></section>
+<footer id="footer">Fictional results only. Keep Terminal open. Press Control-C there to stop.</footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+let stamp='',last=0,when=0;
+async function update(){
+  try{
+    const s=await (await fetch('/status',{cache:'no-store'})).json();
+    el('pair').hidden=!s.code;
+    el('live').hidden=!!s.code;
+    if(s.code && s.stamp!==stamp){
+      stamp=s.stamp;
+      el('site').href=s.site;
+      document.querySelector('code').textContent=s.code.match(/.{4}/g).join(' ');
+      document.querySelector('img').src='/qr?v='+stamp;
+      last=when=0;
+    }else if(!s.code){
+      const now=performance.now();
+      const fps=when?Math.round(1000*(s.count-last)/(now-when)):0;
+      el('phase').textContent=s.status.replaceAll('_',' ');
+      el('resolution').textContent=s.size?s.size+'  /  '+fps+' fps':'Waiting for video';
+      el('counts').textContent=s.count+' frames received · '+s.skipped+' superseded before processing';
+      last=s.count;when=now;
+    }
+    setTimeout(update,1000);
+  }catch{
+    el('live').hidden=el('pair').hidden=true;
+    el('footer').textContent='Receiver stopped. Open Start Wireless.command and reload this page.';
+  }
+}
+update();
+</script>
+</html>

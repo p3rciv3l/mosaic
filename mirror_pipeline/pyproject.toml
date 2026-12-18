@@ -1,0 +1,23 @@
+[project]
+name = "mirror-pipeline"
+version = "0.1.0"
+description = "Opt-in mirror installation: check-in, queue, display"
+requires-python = ">=3.10"
+dependencies = [
+    "aiohttp>=3.11,<4",
+    "aiortc>=1.14,<2",
+    "anthropic>=1.1",
+    "beautifulsoup4>=4.12,<5",
+    "certifi>=2025.1.31",
+    "cryptography>=44,<52",
+    "mediapipe>=0.10.30,<0.11", # local person detection for stable presence
+    "opencv-contrib-python>=4.9",
+    "playwright>=1.56,<2",
+    "pypdf>=5.5,<7",
+    "qrcode>=8,<9",
+    "tldextract>=5.1,<6",
+    "urllib3>=2.5,<3",
+]
+
+[tool.uv]
+package = false
