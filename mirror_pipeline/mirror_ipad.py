@@ -27,7 +27,7 @@ from mirror_reveal import MAX_ATTEMPTS, Installation, background, retry_remainin
 from reveal_codex import JobError
 from mirror_terminal import Console, log
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=12'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=13'
 START_DELAY = 10
 LINK_TIMEOUT = 30
 PORT = 8879

@@ -6,6 +6,68 @@ import {createContext, runInContext} from 'node:vm';
 import {webcrypto} from 'node:crypto';
 
 const script=readFileSync(new URL('../ipad.js',import.meta.url),'utf8');
+const bridge=readFileSync(new URL('../ipad-display.js',import.meta.url),'utf8');
+
+function mirrorBridge(){
+  let receive, notice, timer, now=0;
+  const sent=[], frameElement={style:{}};
+  const window={frameElement,focus(){}};
+  runInContext(bridge,createContext({
+    window, parent:{mosaicDisplay(fn){receive=fn;return message=>sent.push(message)}},
+    document:{body:{append(el){notice=el}},createElement:tag=>({tag,style:{},setAttribute(){}})},
+    queueMicrotask:fn=>fn(),
+    setTimeout(fn,ms){timer={fn,at:now+ms};return timer},
+    clearTimeout(id){if(timer===id)timer=null}
+  }));
+  new window.EventSource();
+  return {notice,sent,frameElement,
+    send(data){receive(JSON.stringify({mode:'live',...data}))},
+    advance(ms){now+=ms;if(timer && now>=timer.at)timer.fn()}
+  };
+}
+
+test('red title lasts ten seconds across heartbeats and the five-second cleanup',()=>{
+  const {notice,send,advance,sent,frameElement}=mirrorBridge();
+  assert.equal(notice.tag,'h1');
+  assert.equal(notice.style.color,'#ff191b');
+  assert.equal(notice.textContent,'Your face is hard to recognize.');
+  for(const phase of ['retrying','browser','blocked','picker_timeout','start_timeout']){
+    send({visit:'a',phase});
+    assert.ok(notice.hidden);
+  }
+  send({visit:'a',phase:'no_match'});
+  assert.equal(notice.hidden,false);
+  assert.equal(frameElement.style.mixBlendMode,'normal');
+  advance(4000);
+  send({visit:'a',phase:'no_match'});
+  advance(1000);
+  send({phase:'wait_clear'});
+  advance(4999);
+  assert.equal(notice.hidden,false);
+  advance(1);
+  assert.equal(frameElement.style.mixBlendMode,'');
+  assert.ok(notice.hidden);
+  send({visit:'a',phase:'no_match'});
+  assert.ok(notice.hidden);
+  assert.deepEqual(sent,[]);
+});
+
+test('red title clears on departure, new visits and results and stays out of rehearsal',()=>{
+  const {notice,send}=mirrorBridge();
+  send({mode:'camera-demo',visit:'a',phase:'no_match'});
+  assert.ok(notice.hidden);
+  send({visit:'a',phase:'poor_quality'});
+  assert.equal(notice.hidden,false);
+  send({phase:'position'});
+  assert.ok(notice.hidden);
+  send({visit:'b',phase:'complete'});
+  assert.equal(notice.hidden,false);
+  send({visit:'b',name:'Mara Vale',facts:[]});
+  assert.ok(notice.hidden);
+  send({visit:'c',phase:'no_match'});
+  send({visit:'d',phase:'selected'});
+  assert.ok(notice.hidden);
+});
 
 function shell(search='?preview=1',hash='',options={}){
   const nodes=new Map(), events={}, classes=new Set();

@@ -47,7 +47,7 @@ also works.
 | Mac launcher | What happens after full screen starts |
 | --- | --- |
 | **Start Wireless.command** | Local rehearsal with fictional results. No photo upload or saved captures. |
-| **Start Wireless Live.command** | Staffed installation. A steady face starts a search. Up to three retries use fresh photos. The iPad stays silent on failure. |
+| **Start Wireless Live.command** | Staffed installation. A steady face starts a search. Up to three retries use fresh photos. |
 | **Start Wireless Live Preview.command** | The same real searches with a mirrored camera preview, attempt count and departure countdown on the iPad. Tap **Hide camera** or **Show camera** to toggle the preview. |
 
 ## Rehearse wirelessly
@@ -111,6 +111,9 @@ The software cannot check consent or distinguish namesakes.
    retries if the picker never opens or the search button never becomes ready.
    It stops after four total attempts, on departure, or when a submission is
    uncertain. Verification, new terms, sign-in and report errors stop the run.
+   Both live modes show “Your face is hard to recognize.” in red for 10 seconds
+   after the last unsuccessful face search or when research finds no supported
+   name. Browser and connection errors do not trigger this message.
    The Mac shows each attempt. In preview mode the iPad also shows the reason,
    a 10-second walk-away countdown, and the start of the next visit.
 6. Leaving full screen keeps the mirror active. Keep Safari in the foreground.
