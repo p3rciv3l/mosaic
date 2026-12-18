@@ -1,5 +1,5 @@
 // Adapt the renderer's existing events and acknowledgments in this frame only.
-// The wireless receiver supports fictional rehearsals and has no search endpoint.
+// Search approval, if enabled, is only available at the Mac operator window.
 (() => {
   let send;
   window.EventSource=class {
@@ -11,7 +11,7 @@
     }
   };
   window.fetch=async (path,init)=>{
-    if(!send || !['/painted','/leave'].includes(path))throw Error('Unavailable in rehearsal');
+    if(!send || !['/painted','/leave'].includes(path))throw Error('Unavailable on iPad');
     send({...JSON.parse(init.body),action:path.slice(1)});
     return new Response('{}',{headers:{'Content-Type':'application/json'}});
   };

@@ -3,6 +3,8 @@ const $=selector=>document.querySelector(selector);
 const setup=$('#setup'), mirror=$('iframe'), video=$('video'), input=$('input');
 const next=$('#next'), label=$('#next span'), cancel=$('#cancel'), error=$('#error');
 const initial=$('#info').textContent;
+const full=()=>document.fullscreenElement||document.webkitFullscreenElement||navigator.standalone||
+  matchMedia('(display-mode: standalone)').matches;
 const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const encoder=new TextEncoder();
 let current=null;
@@ -70,6 +72,7 @@ function fail(text){
   $('#key').hidden=false; cancel.hidden=true; setup.hidden=false;
   $('h1').textContent='Pair your iPad';
   $('#info').textContent=initial;
+  $('header span').textContent='Wireless mirror';
   error.textContent=text; error.hidden=!text;
   next.disabled=false; label.textContent='Start camera';
 }
@@ -121,15 +124,15 @@ async function preview(){
   ch.onmessage=e=>{
     if(current!==s)return;
     s.last=Date.now(); s.latest=e.data;
-    if(!s.active){
-      clearTimeout(s.timer); s.active=true;
-      setup.hidden=true; mirror.hidden=false;
-      // Load the shared renderer with a local transport instead of HTTP events.
-      mirror.srcdoc=s.html;
-      mirror.focus();
-      if(navigator.wakeLock)navigator.wakeLock.request('screen').then(lock=>{
-        if(current===s)s.wake=lock;else lock.release();
-      }).catch(()=>{});
+    if(!s.paired){
+      clearTimeout(s.timer); s.paired=true;
+      const live=JSON.parse(e.data).mode==='live';
+      $('header span').textContent=live?'One live visit':'Fictional rehearsal';
+      $('h1').textContent='Connected';
+      $('#info').textContent=live?
+        'Enter full screen and hold still. Pressing Space on the Mac sends one frame to PimEyes and shows your name and public findings here. Matches can be wrong.':
+        'Enter full screen and hold still for a fictional reveal. The screen stays black between visits.';
+      label.textContent='Enter full screen'; next.disabled=false;
     }
     s.receive?.(s.latest);
   };
@@ -141,15 +144,52 @@ async function preview(){
   await waitForIce(pc);
   s.key=await makeKey(code);
   s.payload=await encrypt(s.key,pc.localDescription.sdp);
-  s.html=(await html).replace('<script>','<script src="ipad-display.js"></script><script>');
+  s.html=(await html).replace('<script>','<script src="ipad-display.js?v=2"></script><script>');
   if(current!==s)return;
   label.textContent='Connect'; next.disabled=false;
+}
+async function enterMirror(s){
+  const root=document.documentElement;
+  if(!full()&&!s.windowed){
+    try{
+      if(root.requestFullscreen)await root.requestFullscreen({navigationUI:'hide'});
+      else if(root.webkitRequestFullscreen)root.webkitRequestFullscreen();
+      else throw Error();
+    }catch{
+      s.windowed=true;
+      error.hidden=false;
+      error.textContent='Safari declined full screen. Use a regular iPad Safari window, or continue with the toolbar.';
+      label.textContent='Continue in Safari';
+      return;
+    }
+  }
+  if(current!==s||s.channel.readyState!=='open')return;
+  error.hidden=true;
+  setup.hidden=true; mirror.hidden=false;
+  if(!s.active){
+    s.active=true;
+    mirror.srcdoc=s.html;
+    if(navigator.wakeLock)navigator.wakeLock.request('screen').then(lock=>{
+      if(current===s)s.wake=lock;else lock.release();
+    }).catch(()=>{});
+  }
+  mirror.focus();
+}
+for(const event of ['fullscreenchange','webkitfullscreenchange']){
+  document.addEventListener(event,()=>{
+    if(current?.active&&!full()&&!current.windowed){
+      mirror.hidden=true; setup.hidden=false;
+      $('h1').textContent='Resume';
+      $('#info').textContent='Tap to hide the Safari toolbar again. Cancel disconnects the camera.';
+    }
+  });
 }
 // This bridge is only used inside the same-origin renderer frame.
 window.mosaicDisplay=receive=>{
   const s=current;
   if(!s?.active)return;
   s.receive=receive;
+  s.channel.send('{"action":"ready"}');
   if(s.latest)receive(s.latest);
   return data=>{
     if(s===current && s.channel.readyState==='open')s.channel.send(JSON.stringify(data));
@@ -173,6 +213,7 @@ window.addEventListener('message',async e=>{
 });
 $('form').onsubmit=e=>{
   e.preventDefault();
+  if(current?.paired){enterMirror(current);return}
   if(current?.payload){connect(current);return}
   if(current)return;
   preview().catch(e=>{
