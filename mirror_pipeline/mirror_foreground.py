@@ -82,6 +82,20 @@ def faces_in_frame(tracker, frame):
                  frontal=b.get('frontal',True)) for b in boxes]
 
 
+def camera_crop(tracker, frame, expected):
+    """Reject a delayed camera still if the person moved or another face took over."""
+    if frame is None or frame.shape[0]*frame.shape[1] > 4_000_000:
+        return None
+    faces = faces_in_frame(tracker,frame)
+    current, _ = primary(faces,frame.shape,live=True)
+    if not current or not expected.tracks(current):
+        return None
+    crop = isolated_crop(frame,current,faces)
+    if crop is None or crop[0] < 24:
+        return None
+    return crop[1]
+
+
 def associated_body(face, people):
     """Assign the selected face to the closest plausible upper body."""
     x, y = face.center
@@ -118,6 +132,9 @@ def _track(args, stop, update, tracker, bodies):
     timeout = args.clear_after or config.leave
     next_detect = 0
     next_body = 0
+    retry = getattr(args, 'retry', None)
+    snapshot = getattr(args, 'snapshot', None)
+    next_still = 0
     while not stop.is_set():
         offset,frame = reader.read()
         now = reader.origin+offset
@@ -126,6 +143,15 @@ def _track(args, stop, update, tracker, bodies):
         next_detect = now+1/args.fps
         faces = faces_in_frame(tracker,frame)
         if stop.is_set() or time.monotonic()-now > config.dropout:
+            continue
+        if retry is not None and retry.is_set():
+            # The browser confirmed a rejected photo before submission. Only
+            # a new steady selection after the operator request may replace it.
+            retry.clear()
+            gate.reset()
+            samples.clear()
+            active = body = missing = None
+            update('cleared')
             continue
         if active is not None:
             # Keep following the person's body even while the face is turned
@@ -160,7 +186,10 @@ def _track(args, stop, update, tracker, bodies):
                 monitor(None, now-missing if missing is not None else 0, len(faces))
             last = now
             continue
-        target,phase = primary(faces,frame.shape,live=getattr(args,'live',False))
+        if now < next_still:
+            update('low_resolution')
+            continue
+        target,phase = primary(faces,frame.shape,live=getattr(args,'live',False) and not snapshot)
         if monitor:
             monitor(None, 0, len(faces))
         if target is None:
@@ -188,7 +217,21 @@ def _track(args, stop, update, tracker, bodies):
         if not decision.complete:
             update('steady')
             continue
-        image = jpeg(max(samples,key=lambda item:item[0])[1])
+        if snapshot:
+            update('capturing')
+            native = camera_crop(tracker, snapshot(), target)
+            if native is None or time.monotonic()-now > 1.4:
+                del native
+                next_still = time.monotonic()+.4
+                samples.clear()
+                gate.reset()
+                update('low_resolution')
+                continue
+            image = jpeg(native)
+            print(f'Camera crop {native.shape[1]} × {native.shape[0]}', flush=True)
+            del native
+        else:
+            image = jpeg(max(samples,key=lambda item:item[0])[1])
         samples.clear()
         active, last = target, now
         body = associated_body(active, bodies.detect(frame))

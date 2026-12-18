@@ -513,6 +513,10 @@ class Installation:
                         elif status == 'no_match':
                             run.status('no_match')
                             return
+                        elif (status == 'poor_quality' and getattr(self.args, 'foreground', False)
+                              and 'searchStarted' not in run.timings):
+                            run.status('poor_quality')
+                            return
                         elif driver:
                             print(f'Browser search stopped ({status}). No second search submitted.', flush=True)
                             run.status('blocked')

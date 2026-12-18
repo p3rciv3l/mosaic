@@ -6,7 +6,7 @@ import tempfile
 import time
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
 from cryptography.exceptions import InvalidTag
@@ -40,6 +40,42 @@ class WirelessTests(unittest.TestCase):
 
 
 class PeerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_only_once_for_current_rejected_unsubmitted_photo(self):
+        with (patch('mirror_reveal.FACE_MODEL', Path(__file__)),
+              patch('mirror_playwright.SessionBrowser'), tempfile.TemporaryDirectory() as folder):
+            app = Installation(settings(['--source', 'ipad', '--live', '--playwright',
+                                         '--downloads', folder, '--detector', __file__]))
+            receiver = WirelessVisit(live_app=app)
+            self.addAsyncCleanup(receiver.close)
+            run = Visit(history=app.history)
+            app.activate(run, receiver.display)
+            for phase in ('browser', 'no_match', 'blocked'):
+                run.status(phase)
+                self.assertFalse(receiver.retry_photo(run.id))
+            run.status('poor_quality')
+            self.assertFalse(receiver.retry_photo('stale'))
+            run.timings['searchStarted'] = 0
+            self.assertFalse(receiver.retry_photo(run.id))
+            del run.timings['searchStarted']
+            self.assertTrue(receiver.retry_photo(run.id))
+            self.assertTrue(app.args.retry.is_set())
+            self.assertFalse(receiver.retry_photo(run.id))
+
+    async def test_only_requested_still_chunks_join_in_channel_order(self):
+        with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
+            receiver = WirelessVisit()
+        self.addAsyncCleanup(receiver.close)
+        receiver.channel = Mock(readyState='open')
+        def reply(request):
+            nonce = json.loads(request)['still'].encode()
+            receiver.message(b'x'*16 + b'\x01old')
+            receiver.message(nonce + b'\x00first')
+            receiver.message(nonce + b'\x01last')
+            receiver.message(nonce + b'\x01duplicate')
+        receiver.channel.send.side_effect = reply
+        self.assertEqual(await receiver.camera_frame(), b'firstlast')
+        self.assertIsNone(receiver.pending)
+
     async def test_display_claim_only_after_paint_and_no_success_on_interruption(self):
         with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
             receiver = WirelessVisit()

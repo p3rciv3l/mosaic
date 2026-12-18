@@ -18,6 +18,8 @@ a{color:white;text-underline-offset:.18em}
 footer{border-top:1px solid #414141;padding-top:18px;color:#bbb;font-size:15px}
 code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:white;letter-spacing:.03em;margin-top:14px;user-select:all}
 [hidden]{display:none}
+button{margin-top:1em;padding:14px 18px;background:#ff544a;color:black;border:0;border-radius:4px;font:700 18px Helvetica,Arial,sans-serif;letter-spacing:-.04em;cursor:pointer}
+button:disabled{opacity:.55}
 @media(max-width:680px){section{grid-template-columns:1fr;margin:4vh 0}img{max-width:280px;grid-row:1}p{max-width:100%}}
 </style>
 <main>
@@ -28,7 +30,7 @@ code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:wh
 <p>Or enter this code at <a id="site" target="_blank" rel="noreferrer">the iPad site</a></p><code></code></div>
 <img alt="Mosaic iPad pairing code">
 </section>
-<section id="live" hidden><h1 id="phase"></h1><div><small id="resolution"></small><p id="help"></p><p id="counts"></p></div></section>
+<section id="live" hidden><h1 id="phase"></h1><div><small id="resolution"></small><p id="help"></p><button id="retry" hidden>Retry with a fresh photo</button><p id="counts"></p></div></section>
 <footer id="footer">Fictional results only. Keep Terminal open. Press Control-C there to stop.</footer>
 </main>
 <script>
@@ -37,6 +39,8 @@ const instructions={
   Connecting:['Connecting','Keep Safari open. The pairing tab will close on its own.'],
   paired:['Paired','Start full screen on the iPad. Selection begins after that tap.'],
   intake:['Selected','Preparing a single photo.'],
+  capturing:['Checking detail','Checking the camera-resolution crop on this Mac.'],
+  poor_quality:['Photo too blurry','PimEyes rejected the photo before search. Improve the light or move closer, then retry with a fresh photo.'],
   browser:['Opening search','Preparing the signed-in Chrome tab.'],
   uploaded:['Photo selected','Waiting for the search to start.'],
   searching:['Searching','Waiting for results from PimEyes.'],
@@ -63,6 +67,13 @@ const instructions={
 const reasons={multiple:'More than one person detected.',jump:'Position changed abruptly.',
                stall:'Video briefly stalled.',left:'Visit ended on the iPad.'};
 let stamp='',last=0,when=0;
+const retry=el('retry');
+retry.onclick=async()=>{
+  retry.disabled=true;
+  try{
+    await fetch('/retry',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:retry.dataset.id})});
+  }finally{retry.hidden=true}
+};
 async function update(){
   try{
     const s=await (await fetch('/status',{cache:'no-store'})).json();
@@ -75,6 +86,11 @@ async function update(){
       document.querySelector('img').src='/qr?v='+stamp;
       last=when=0;
     }else if(!s.code){
+      retry.hidden=!s.retry;
+      if(s.retry&&s.retry!==retry.dataset.id){
+        retry.dataset.id=s.retry;
+        retry.disabled=false;
+      }
       const now=performance.now();
       const fps=when?Math.round(1000*(s.count-last)/(now-when)):0;
       const [title,hint]=instructions[s.status]||[s.status.replaceAll('_',' '),''];

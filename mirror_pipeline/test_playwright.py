@@ -393,6 +393,19 @@ class PlaywrightTests(unittest.TestCase):
                 self.assertEqual(self.page.evaluate('counts.report'), 0)
                 self.assertFalse(self.report.exists())
 
+    def test_quality_rejection_before_standard_search_allows_a_fresh_photo(self):
+        for notice in ('Blurry or Low-Quality Photo Detected',
+                       'The photo is too blurry or low‑quality for standard search.'):
+            with self.subTest(notice=notice):
+                html = fixture(self.pdf).replace('<main>', '<main><button>Start Search</button>')
+                html = html.replace('<button onclick="counts.submit', '<button disabled onclick="counts.submit')
+                html = html.replace('</dialog>', f'<p>{notice}</p>'
+                                    '<button onclick="counts.submit++">Deep Search</button></dialog>')
+                self.page.set_content(html)
+                self.assertEqual(self.search(timeout=2)['status'], 'poor_quality')
+                self.assertNotIn('searchStarted', self.run_visit.timings)
+                self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=0, report=0, pdf=0))
+
     def test_no_match_before_report(self):
         self.page.set_content(fixture(self.pdf).replace('Best matches', 'No matches found.'))
         self.assertEqual(self.search()['status'], 'no_match')

@@ -24,7 +24,7 @@ from qrcode.image.svg import SvgPathImage
 from mirror_reveal import Installation, background, settings, warm_reader
 from reveal_codex import JobError
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=4'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=5'
 PORT = 8879
 STATIC = Path(__file__).resolve().with_name('static')
 PAIR_TTL = 15 * 60
@@ -106,6 +106,9 @@ class WirelessVisit:
             ['--source', 'ipad'] + (['--select-only'] if diagnostic else [])))
         args = self.app.args
         self.frames = args.source = WirelessFrames()
+        self.retry = args.retry = threading.Event()
+        self.native = False
+        self.pending = None
         args.foreground = True
         args.monitor = self.monitor
         self.progress = {}
@@ -161,7 +164,56 @@ class WirelessVisit:
         channel.on('close', self.done.set)
         channel.on('message', self.message)
 
+    async def camera_frame(self):
+        nonce = secrets.token_hex(8)
+        future = asyncio.get_running_loop().create_future()
+        self.pending = (nonce.encode(), bytearray(), future)
+        try:
+            if self.channel.readyState != 'open':
+                return None
+            self.channel.send(json.dumps({'still': nonce}))
+            return await asyncio.wait_for(future, 1.1)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self.pending = None
+
+    def snapshot(self):
+        # Called from the detector thread. Video reception stays on the event loop.
+        import cv2
+        import numpy as np
+        request = asyncio.run_coroutine_threadsafe(self.camera_frame(), self.loop)
+        try:
+            payload = request.result(timeout=1.25)
+        except TimeoutError:
+            request.cancel()
+            return None
+        if not payload or self.done.is_set():
+            return None
+        return cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+    def retry_photo(self, identifier):
+        with self.app.lock:
+            run = self.app.current
+            if (not self.app.args.live or not run or run.id != identifier
+                    or run.phase != 'poor_quality' or 'searchStarted' in run.timings
+                    or self.done.is_set() or self.retry.is_set()):
+                return False
+            self.retry.set()
+            return True
+
     def message(self, raw):
+        if isinstance(raw, bytes):
+            if self.pending and 17 < len(raw) <= 16017:
+                nonce, buffer, future = self.pending
+                if raw[:16] == nonce and not future.done():
+                    if len(buffer)+len(raw)-17 > 1_500_000:
+                        future.set_result(None)
+                        return
+                    buffer.extend(raw[17:])
+                    if raw[16] == 1:
+                        future.set_result(buffer)
+            return
         if not isinstance(raw, str) or len(raw) > 1024:
             return
         try:
@@ -175,6 +227,7 @@ class WirelessVisit:
                 elif action == 'ready' and data.get('mode') == (
                         'live-verbal-v1' if self.app.args.live else 'rehearsal'):
                     self.ready = True
+                    self.native = data.get('still') is True
                 elif action == 'stop':
                     self.done.set()
                 elif action == 'painted':
@@ -248,6 +301,7 @@ class WirelessVisit:
 
     async def run(self):
         app = self.app
+        self.loop = asyncio.get_running_loop()
         previous, heartbeat = None, 0
         while not self.done.is_set():
             now = time.monotonic()
@@ -272,6 +326,8 @@ class WirelessVisit:
                     self.frames.slot = None
                 self.last_ping = now
                 with app.lock:
+                    if self.native and app.args.live:
+                        app.args.snapshot = self.snapshot
                     app.displays[self.display] = ch
                     app.arm(app.idle(), self.display)
                 background(app.watch)
@@ -308,8 +364,9 @@ class WirelessVisit:
 
 
 class Station:
-    def __init__(self, host, diagnostic=False, live_app=None):
+    def __init__(self, host, diagnostic=False, live_app=None, preview=False):
         self.host = host
+        self.site = SITE + ('&preview=1' if preview else '')
         self.diagnostic = diagnostic
         self.live_app = live_app
         self.finished = asyncio.Event()
@@ -373,6 +430,14 @@ class Station:
             raise web.HTTPForbidden()
         if not self.visit and time.monotonic() >= self.expiry:
             self.rotate()
+        if request.path == '/retry':
+            if (request.headers.get('Origin') != f'http://127.0.0.1:{PORT}'
+                    or request.content_type != 'application/json'):
+                raise web.HTTPForbidden()
+            data = await request.json()
+            if not self.visit or not isinstance(data, dict) or not self.visit.retry_photo(data.get('id')):
+                raise web.HTTPConflict()
+            return web.json_response({'ok': True})
         if request.path == '/':
             html = (STATIC / 'wireless.html').read_text()
             if self.live_app:
@@ -382,18 +447,20 @@ class Station:
         if request.path == '/qr':
             if self.visit:
                 raise web.HTTPConflict()
-            img = qrcode.make(SITE + '#' + self.code, image_factory=SvgPathImage)
+            img = qrcode.make(self.site + '#' + self.code, image_factory=SvgPathImage)
             return web.Response(body=img.to_string(), content_type='image/svg+xml')
         if self.visit:
             frames = self.visit.frames
             progress = self.visit.progress.copy()
             if self.visit.left:
                 progress['reason'] = 'left'
+            if self.visit.status == 'poor_quality' and not self.visit.retry.is_set():
+                progress['retry'] = self.visit.last_visit
             return web.json_response(dict(status=self.visit.status, size=frames.size,
                                           visits=self.visit.submissions, outcome=self.visit.last_outcome,
                                           painted=self.visit.painted, count=frames.received,
                                           skipped=frames.overwritten, **progress))
-        return web.json_response(dict(code=self.code, stamp=self.stamp, site=SITE))
+        return web.json_response(dict(code=self.code, stamp=self.stamp, site=self.site))
 
 
 @web.middleware
@@ -404,11 +471,12 @@ async def no_cache(request, handler):
     return response
 
 
-async def serve(host, diagnostic, launch, live_app=None):
-    station = Station(host, diagnostic, live_app)
+async def serve(host, diagnostic, launch, live_app=None, preview=False):
+    station = Station(host, diagnostic, live_app, preview)
     local = web.Application(middlewares=[no_cache])
     for path in ('/', '/qr', '/status'):
         local.router.add_get(path, station.operator)
+    local.router.add_post('/retry', station.operator)
     lan = web.Application(middlewares=[no_cache], client_max_size=32768)
     lan.router.add_get('/pair', station.pairing)
     lan.router.add_post('/pair', station.pairing)
@@ -433,6 +501,7 @@ async def serve(host, diagnostic, launch, live_app=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--open', action='store_true', help='Show the QR code in regular Chrome')
+    parser.add_argument('--preview', action='store_true', help='Show a mirrored camera feed on the iPad for testing')
     parser.add_argument('--address', help='Mac Wi-Fi IPv4 address, automatically detected by default')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--select-only', action='store_true', help='Show camera diagnostics instead of a reveal')
@@ -452,7 +521,7 @@ if __name__ == '__main__':
                   'Allow the connection in regular Chrome if prompted.', flush=True)
             live.session.prepare(live.shutdown)
             background(warm_reader)
-        asyncio.run(serve(str(ip), options.select_only, options.open, live))
+        asyncio.run(serve(str(ip), options.select_only, options.open, live, options.preview))
     except KeyboardInterrupt:
         pass
     except JobError as exc:

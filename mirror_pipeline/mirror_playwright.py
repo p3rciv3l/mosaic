@@ -28,6 +28,9 @@ DEVTOOLS_PORT = Path.home() / 'Library/Application Support/Google/Chrome/DevTool
 NO_RESULTS = re.compile(
     r"^(?:no (?:best )?(?:results?|match(?:es)?)(?: found)?|"
     r"we haven['’]t found any results with your face)[.!]?$", re.I)
+POOR_QUALITY = re.compile(
+    r'^(?:blurry or low[ \u2010-\u2015-]quality photo detected|'
+    r'the photo is too blurry or low[ \u2010-\u2015-]quality for standard search)[.!]?$', re.I)
 
 
 def connect_regular_chrome(engine):
@@ -272,6 +275,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
     download = control(page, r'^(?:pdf|download(?: (?:the )?(?:pdf|report|pdf report|report pdf))?)$',
                        active=True)
     empty = page.get_by_text(NO_RESULTS).filter(visible=True)
+    rejected = page.get_by_text(POOR_QUALITY).filter(visible=True)
     best = page.get_by_text(re.compile(
         r'^best(?: match(?:es)?| results)?(?:\s*\(\d+\))?$', re.I)).filter(visible=True)
     blockers = login.or_(verification).or_(error).or_(unchecked)
@@ -318,6 +322,9 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 mark('pdfVerified')
                 return step
             if not started:
+                if rejected.count() and not start.count() and not generate.count() and not best.count():
+                    # Standard search was disabled. Do not select Deep Search.
+                    return result('poor_quality')
                 dialogs = modal.count()
                 if dialogs > 1:
                     raise JobError('Ambiguous search dialogs.')

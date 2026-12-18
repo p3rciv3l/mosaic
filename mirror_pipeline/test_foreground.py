@@ -3,7 +3,7 @@
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -17,6 +17,19 @@ OTHER = dict(x=.01, y=.18, w=.27, h=.27, frontal=True)
 
 
 class ForegroundTests(unittest.TestCase):
+    def test_camera_resolution_still_requires_same_position_and_sharp_face(self):
+        from mirror_foreground import Face, camera_crop
+        tracker = Mock()
+        expected = Face(**MAIN)
+        frame = np.random.default_rng(5).integers(0, 256, (1280, 720, 3), dtype=np.uint8)
+        tracker.rectangles.return_value = [MAIN]
+        crop = camera_crop(tracker, frame, expected)
+        self.assertGreater(crop.shape[0], 640)
+        self.assertIsNone(camera_crop(tracker, np.zeros_like(frame), expected))
+        self.assertIsNone(camera_crop(tracker, None, expected))
+        tracker.rectangles.return_value = [dict(MAIN, x=.63)]
+        self.assertIsNone(camera_crop(tracker, frame, expected))
+
     def test_live_waits_for_detail_during_webrtc_warmup(self):
         from mirror_foreground import Face, primary
         face = Face(.33,.22,.28,.16)

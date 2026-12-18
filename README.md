@@ -9,6 +9,7 @@ mirror while the Mac selects a steady frame. No microphone is used.
 | --- | --- |
 | **Start Wireless.command** | Local rehearsal with fictional results. No photo upload or saved captures. |
 | **Start Wireless Live.command** | Staffed installation. A steady foreground face starts one automatic PimEyes search for that visit, followed by public research. |
+| **Start Wireless Live Preview.command** | The same real searches with a mirrored camera preview on the iPad only. Tap **Hide camera** or **Show camera** to toggle the preview. |
 
 ## Rehearse wirelessly
 
@@ -54,13 +55,19 @@ The software cannot check consent or distinguish namesakes.
    search and consume account capacity.
 4. The participant faces the iPad and stays through the reveal. Background people
    can remain. Mosaic weighs face size, position and pose. If two faces compete,
-   one can move closer. The selected crop excludes other detected faces.
+   one can move closer. The Mac requests a camera-resolution still over the
+   paired connection and checks the face position and sharpness before upload.
+   The selected crop excludes other detected faces.
    After selection, MediaPipe tracks the participant’s body and face. A head
    turn, fidget or second face does not start another search. The visit clears
    after both the tracked body and face have been missing for 10 continuous
    seconds. Tracking uses geometry and can confuse people who trade places or
    overlap. A blocked request is never replayed within the same visit.
-5. Close the iPad tab or press Control-C in Terminal to end the session. Restart
+5. If the Mac shows **Photo too blurry**, improve the light or move closer.
+   Click **Retry with a fresh photo** on the Mac and stay in view. This option
+   requires an explicit quality rejection before a standard search started.
+   Submitted searches, no matches and uncertain outcomes cannot be retried.
+6. Close the iPad tab or press Control-C in Terminal to end the session. Restart
    the launcher for a new live pairing. Keep Chrome debugging enabled.
 
 ## Set up the Mac
