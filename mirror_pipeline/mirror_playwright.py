@@ -274,10 +274,11 @@ def ready_chooser(page, guard, mark=None):
 
 
 def empty_report_since(page, since, now):
-    """A loading counter alone is inconclusive. Require the post-search alert and disabled report."""
-    alert = page.get_by_role('dialog').filter(has_text='Stay Updated On New Results').filter(visible=True)
-    if (alert.count() != 1 or alert.get_by_role('button', name='Not Now', exact=True).count() != 1
-            or alert.get_by_role('button', name='Create Alert', exact=True).count() != 1):
+    """A loading counter alone is inconclusive. Require an explicit report rejection."""
+    unavailable = page.get_by_text('Report unavailable', exact=True).filter(visible=True)
+    requires_best = page.get_by_text(
+        'You can only generate a report if your search has a Best Match.').filter(visible=True)
+    if not unavailable.count() or not requires_best.count():
         return None
     if (not control(page, r'^(?:premium search\s+)?0 best matches loaded$').count()
             or not control(page, r'^generate report$').count()

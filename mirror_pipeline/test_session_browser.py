@@ -13,11 +13,10 @@ from reveal_research import Visit
 
 
 class SessionBrowserTests(unittest.TestCase):
-    def test_zero_matches_needs_post_search_alert_and_inactive_report_screen(self):
+    def test_zero_matches_needs_explicit_unavailable_report_and_no_active_load(self):
         page = Mock()
-        modal = page.get_by_role.return_value.filter.return_value.filter.return_value
-        modal.count.return_value = 1
-        modal.get_by_role.return_value.count.return_value = 1
+        notice = page.get_by_text.return_value.filter.return_value
+        notice.count.return_value = 1
         page.locator.return_value.count.return_value = 0
         counts = {'zero': 1, 'reports': 2}
         def controls(page, pattern):
@@ -27,9 +26,9 @@ class SessionBrowserTests(unittest.TestCase):
         driver.control.side_effect = controls
         self.assertEqual(driver.empty_report_since(page, None, 2), 2)
         self.assertEqual(driver.empty_report_since(page, 2, 7), 2)
-        modal.count.return_value = 0
+        notice.count.return_value = 0
         self.assertIsNone(driver.empty_report_since(page, 2, 7))
-        modal.count.return_value = 1
+        notice.count.return_value = 1
         page.locator.return_value.count.return_value = 1
         self.assertIsNone(driver.empty_report_since(page, 2, 7))
         page.locator.return_value.count.return_value = 0
