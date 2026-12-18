@@ -15,11 +15,11 @@ OTHER = Person(.65, .14, .32, .62)
 
 
 class VisualAbsenceTests(unittest.TestCase):
-    def stream(self, observations, *, clear_after=10, leave=2.5, stop_on=None):
+    def stream(self, observations, *, clear_after=10, leave=2.5, stop_on=None, monitor=None):
         args = SimpleNamespace(
             capture=Config(dwell=.1, interval=.1, shots=1, dropout=.25, leave=leave),
             source='synthetic', detector=None, fps=10, upload_count=1,
-            clear_after=clear_after)
+            clear_after=clear_after, monitor=monitor)
         stop = threading.Event()
         events = []
 
@@ -72,6 +72,19 @@ class VisualAbsenceTests(unittest.TestCase):
         events = self.stream([[OTHER]] + [[]] * 99 + [[PERSON]] + [[]] * 101 + [[OTHER]] * 2)
         self.assertEqual(events, ['interrupted'] + ['wait_clear'] * 200 +
                          ['cleared', 'steady', 'selected'])
+
+    def test_operator_sees_why_one_bad_frame_cleared_the_reveal(self):
+        for trigger, reason in (([[PERSON, OTHER]], 'multiple'), ([[OTHER]], 'jump'),
+                                ([None] * 8 + [[PERSON]], 'stall')):
+            with self.subTest(reason=reason):
+                reports = []
+                events = self.stream([[PERSON]] * 5 + trigger + [[]] * 50,
+                                     monitor=lambda *values: reports.append(values))
+                self.assertEqual(events[5], 'interrupted')
+                self.assertEqual(events[-1], 'wait_clear')
+                self.assertEqual(reports[-1][0], reason)
+                self.assertAlmostEqual(reports[-1][1], 4.9)
+                self.assertEqual(reports[-1][2], 0)
 
     def test_grace_does_not_delay_cancellation_or_suppress_camera_failure(self):
         self.assertEqual(self.stream([[]] * 110, stop_on='absent'), ['absent'])

@@ -28,11 +28,24 @@ code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:wh
 <p>Or enter this code at <a id="site" target="_blank" rel="noreferrer">the iPad site</a></p><code></code></div>
 <img alt="Mosaic iPad pairing code">
 </section>
-<section id="live" hidden><h1 id="phase"></h1><div><small id="resolution"></small><p id="counts"></p></div></section>
+<section id="live" hidden><h1 id="phase"></h1><div><small id="resolution"></small><p id="help"></p><p id="counts"></p></div></section>
 <footer id="footer">Fictional results only. Keep Terminal open. Press Control-C there to stop.</footer>
 </main>
 <script>
 const el=id=>document.getElementById(id);
+const instructions={
+  Connecting:['Connecting','Keep Safari open. The pairing tab will close on its own.'],
+  opening:['Starting up','The camera is connected. Loading the detectors.'],
+  position:['Ready','Face the iPad alone. Center your head and shoulders about an arm’s length away.'],
+  face_camera:['Face the iPad','Look toward the front camera in good light.'],
+  steady:['Hold still','Keep your face in view for a moment.'],
+  multiple:['One at a time','Keep only one person in view.'],
+  wait_clear:['Step away','Keep the whole frame empty for 10 seconds. Wait for Ready before coming back.'],
+  locked:['Frame selected','Step out of view until the detector resets.'],
+  'Fictional reveal':['On screen','The iPad should show Mara Vale. Step out of view for 10 seconds to clear.']
+};
+const reasons={multiple:'More than one person detected.',jump:'Position changed abruptly.',
+               stall:'Video briefly stalled.',left:'Visit ended on the iPad.'};
 let stamp='',last=0,when=0;
 async function update(){
   try{
@@ -48,9 +61,14 @@ async function update(){
     }else if(!s.code){
       const now=performance.now();
       const fps=when?Math.round(1000*(s.count-last)/(now-when)):0;
-      el('phase').textContent=s.status.replaceAll('_',' ');
+      const [title,hint]=instructions[s.status]||[s.status.replaceAll('_',' '),''];
+      el('phase').textContent=title;
+      const why=s.status==='wait_clear'?reasons[s.reason]:'';
+      const progress=s.empty>0?' Empty for '+s.empty.toFixed(1)+' of 10 seconds.':'';
+      el('help').textContent=(why?why+' ':'')+hint+progress;
       el('resolution').textContent=s.size?s.size+'  /  '+fps+' fps':'Waiting for video';
-      el('counts').textContent=s.count+' frames received · '+s.skipped+' superseded before processing';
+      const paint=s.painted!=null?' · Last name displayed in '+s.painted+' ms':'';
+      el('counts').textContent=s.count+' frames received · '+s.skipped+' superseded before processing'+paint;
       last=s.count;when=now;
     }
     setTimeout(update,1000);

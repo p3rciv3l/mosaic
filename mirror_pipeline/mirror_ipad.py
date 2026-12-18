@@ -103,6 +103,10 @@ class Rehearsal:
     def __init__(self, diagnostic=False):
         args = settings(['--source', 'ipad'] + (['--select-only'] if diagnostic else []))
         self.frames = args.source = WirelessFrames()
+        args.monitor = self.monitor
+        self.progress = {}
+        self.left = False
+        self.painted = None
         self.app = Installation(args)
         self.display = secrets.token_hex(16)
         self.peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
@@ -119,6 +123,10 @@ class Rehearsal:
         def state():
             if self.peer.connectionState in ('failed', 'closed'):
                 self.done.set()
+
+    def monitor(self, reason, empty, count):
+        # Only anonymous gate state goes to the operator on loopback.
+        self.progress = dict(reason=reason, empty=round(empty, 1), visible=count)
 
     def on_track(self, track):
         if track.kind != 'video' or self.video is not None:
@@ -161,9 +169,11 @@ class Rehearsal:
                     self.done.set()
                 elif action == 'painted':
                     self.app.painted(data, self.display)
+                    self.painted = self.app.current.painted_ms
                 elif action == 'leave':
                     run = self.app.current
                     if run and run.id == data.get('id') and self.app.owner == self.display:
+                        self.left = True
                         self.app.end(run)
         except (ValueError, TypeError):
             # Ignore stale acknowledgments from a previous visit.
@@ -204,6 +214,8 @@ class Rehearsal:
                 view = run.screen() if run else app.idle()
                 view['mode'] = app.args.mode
                 self.status = 'Fictional reveal' if view.get('name') else view.get('phase', 'Connected')
+                if self.status != 'wait_clear':
+                    self.left = False
             if previous != view or now >= heartbeat:
                 ch.send(json.dumps(view))
                 if run and view.get('facts') and previous != view:
@@ -292,8 +304,12 @@ class Station:
             return web.Response(body=img.to_string(), content_type='image/svg+xml')
         if self.visit:
             frames = self.visit.frames
+            progress = self.visit.progress.copy()
+            if self.visit.left:
+                progress['reason'] = 'left'
             return web.json_response(dict(status=self.visit.status, size=frames.size,
-                                          count=frames.received, skipped=frames.overwritten))
+                                          painted=self.visit.painted, count=frames.received,
+                                          skipped=frames.overwritten, **progress))
         return web.json_response(dict(code=self.code, stamp=self.stamp, site=SITE))
 
 

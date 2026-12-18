@@ -81,7 +81,8 @@ def follow(args, stop, update):
         # Use the gate's continuous absence clock without changing recorder rearming.
         config = replace(config, leave=clear_after)
     gate = PresenceGate(config, rolling=True)
-    waiting = False
+    interruption = None
+    monitor = getattr(args, 'monitor', None)
     previous = None
     samples = deque(maxlen=config.shots)
     feed = observations(args.source, args.detector, config, args.fps, stop, realtime=True)
@@ -103,21 +104,24 @@ def follow(args, stop, update):
                     if decision.departed or (overdue and not stalled and (visible or delta <= config.dropout)):
                         gate.reset()
                         previous = None
-                        waiting = False
+                        interruption = None
                         update('cleared')
-                    elif waiting:
+                    elif interruption:
                         update('wait_clear')
                     elif (stalled or len(visible) > 1 or
                           (visible and not _compatible_boxes(previous, visible[0]))):
                         # Keep the gate latched until the space clears, so we
                         # can't reuse this visit or submit a new selection early.
-                        waiting = True
+                        interruption = 'stall' if stalled else 'multiple' if len(visible) > 1 else 'jump'
                         update('interrupted')
                     elif not visible:
                         update('absent')
                     else:
                         previous = visible[0]
                         update('present')
+                    if monitor:
+                        empty = 0. if gate.absent_since is None else now - gate.absent_since
+                        monitor(interruption, empty, len(visible))
                 elif decision.departed:
                     update('departed')
                 elif stalled or len(visible) > 1 or (visible and gap > .6):
