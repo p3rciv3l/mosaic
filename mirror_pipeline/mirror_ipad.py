@@ -27,7 +27,7 @@ from mirror_reveal import MAX_ATTEMPTS, Installation, background, retry_remainin
 from reveal_codex import JobError
 from mirror_terminal import Console, log
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=14'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=15'
 START_DELAY = 10
 LINK_TIMEOUT = 30
 PORT = 8879
@@ -163,6 +163,7 @@ class WirelessFrames:
         self.slot = None
         self.closed = False
         self.paused = False
+        self.failed_visit = False
         self.received = self.overwritten = 0
         self.size = ''
 
@@ -425,6 +426,7 @@ class WirelessVisit:
             self.last_outcome = 'not_shown'
         if status == 'wait_clear' and self.last_outcome and self.last_outcome != 'revealed':
             status = self.last_outcome
+        self.frames.failed_visit = app.args.live and status in ('no_match', 'poor_quality', 'complete')
         if status == 'browser' and run:
             if 'reportRequested' in run.timings:
                 status = 'report_pending'

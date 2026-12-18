@@ -36,7 +36,8 @@ class ForegroundTests(unittest.TestCase):
         self.assertEqual(primary([face],(640,360,3),live=True),(None,'low_resolution'))
         self.assertEqual(primary([face],(1280,720,3),live=True),(face,'steady'))
 
-    def stream(self, boxes, bodies=(), *, retry_at=None, snapshot=None, pause_until=0, timestamps=None):
+    def stream(self, boxes, bodies=(), *, retry_at=None, snapshot=None, pause_until=0,
+               timestamps=None, failed=False):
         stop = threading.Event()
         retry = threading.Event()
         frame = np.random.default_rng(1).integers(80, 170, (500, 500, 3), dtype=np.uint8)
@@ -53,7 +54,7 @@ class ForegroundTests(unittest.TestCase):
             if i == len(boxes)-1:
                 stop.set()
             return clock.return_value, frame
-        reader = SimpleNamespace(read=read, origin=0, close=lambda:None)
+        reader = SimpleNamespace(read=read, origin=0, close=lambda:None, failed_visit=failed)
         args = SimpleNamespace(foreground=True, source=reader, detector=None, clear_after=10,
                                capture=Config(dwell=.24, interval=.03, shots=5, dropout=.2),
                                fps=30, upload_count=1, retry=retry, snapshot=snapshot)
@@ -159,6 +160,18 @@ class ForegroundTests(unittest.TestCase):
                 stamps = [i/30 for i in range(16)] + [1+i*gap for i in range(12)]
                 events = self.stream([[MAIN]]*16 + [[]]*12, timestamps=stamps)
                 self.assertEqual(sum(e[0]=='cleared' for e in events), clears)
+
+    def test_failed_visit_allows_a_fresh_arrival_without_waiting_ten_seconds(self):
+        shapes = [[MAIN]]*20 + [[]]*24 + [[MAIN]]*30
+        for failed, picks in [(True, ['selected','cleared','selected']), (False, ['selected'])]:
+            events = self.stream(shapes, failed=failed)
+            self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')], picks)
+
+    def test_failure_does_not_restart_for_a_blink_or_a_head_turn(self):
+        from mirror_presence import Person
+        for gap, bodies in [(8, []), (75, [Person(.12,.16,.75,.82)])]:
+            events = self.stream([[MAIN]]*20 + [[]]*gap + [[MAIN]]*30, bodies, failed=True)
+            self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')], ['selected'])
 
     def test_a_bystander_cannot_hold_the_departed_visit(self):
         from mirror_presence import Person

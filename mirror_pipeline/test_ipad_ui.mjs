@@ -52,13 +52,15 @@ test('red title lasts twenty seconds across heartbeats and the five-second clean
   assert.deepEqual(sent,[]);
 });
 
-test('red title clears on departure, new visits and results and stays out of rehearsal',()=>{
+test('red title survives an empty room and clears on new arrivals and results',()=>{
   const {notice,send}=mirrorBridge();
   send({mode:'camera-demo',visit:'a',phase:'no_match'});
   assert.ok(notice.hidden);
   send({visit:'a',phase:'poor_quality'});
   assert.equal(notice.hidden,false);
   send({phase:'position'});
+  assert.equal(notice.hidden,false);
+  send({phase:'steady'});
   assert.ok(notice.hidden);
   send({visit:'b',phase:'complete'});
   assert.equal(notice.hidden,false);

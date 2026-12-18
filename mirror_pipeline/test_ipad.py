@@ -358,6 +358,8 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(receiver.status, 'recapturing')
                             self.assertEqual(receiver.diagnostics()['retryReason'], outcome)
                     self.assertEqual(run.phase, 'no_match')
+                    receiver.display_view(run)
+                    self.assertTrue(receiver.frames.failed_visit)
                     self.assertFalse(receiver.retry.wait(.25))
                     update('retake', [b'bad'], 250, time.monotonic()-.25)
                     self.assertIs(app.current, run)
@@ -365,6 +367,8 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                     update('cleared')
                     update('selected', [b'fresh'], 250, time.monotonic()-.25)
                     receiver.submit(app.current, time.monotonic())
+                    receiver.display_view(app.current)
+                    self.assertFalse(receiver.frames.failed_visit)
                     self.assertEqual(app.attempt, 1)
                     self.assertEqual(receiver.visit_count, 2)
                 except Exception as exc:

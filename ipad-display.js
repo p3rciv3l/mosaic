@@ -16,9 +16,9 @@
     window.frameElement.style.mixBlendMode='';
   }
   function updateNotice({mode,visit,phase,name}){
-    // The Mac releases the finished run after five seconds. Keep the notice
-    // for the rest of its twenty seconds while that visitor is still present.
-    if(mode==='live' && !name && phase==='wait_clear' && !visit)return;
+    // Cleanup and an empty room don't shorten the timer. The next active
+    // camera phase clears the message before another search starts.
+    if(mode==='live' && !name && !visit && ['wait_clear','position'].includes(phase))return;
     if(mode!=='live' || name || !visit || !['no_match','poor_quality','complete'].includes(phase)){
       clearNotice();
       return;

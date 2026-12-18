@@ -296,7 +296,7 @@ async function preview(s){
   await waitForIce(pc);
   s.key=await makeKey(code);
   s.payload=await encrypt(s.key,pc.localDescription.sdp);
-  s.html=(await html).replace('<script>','<script src="ipad-display.js?v=4"></script><script>');
+  s.html=(await html).replace('<script>','<script src="ipad-display.js?v=5"></script><script>');
   if(current!==s)return;
   clearTimeout(s.timer);
   label.textContent=s.requested?startLabels[s.requested]:'Connect'; next.disabled=false;

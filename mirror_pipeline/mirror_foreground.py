@@ -153,7 +153,11 @@ def _track(args, stop, update, tracker, bodies):
             # little jitter but never count a paused link or a long gap.
             if now-last > 1.5 or getattr(reader, 'paused', False):
                 missing = None
-            if missing is not None and now-missing + 1e-9 >= timeout:
+            # An arrival can interrupt the failure notice only after the prior
+            # face and torso have both gone. A head turn still keeps the visit.
+            fresh_arrival = (getattr(reader, 'failed_visit', False) and missing is not None
+                             and now-missing >= .6 and primary(faces, frame.shape)[0] is not None)
+            if fresh_arrival or (missing is not None and now-missing + 1e-9 >= timeout):
                 gate.reset()
                 samples.clear()
                 active = body = missing = last = None

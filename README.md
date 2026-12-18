@@ -16,7 +16,7 @@ Once the iPad display is ready, Mosaic waits 10 seconds before looking for
 a steady face. Setup frames are discarded. Tracking works with the toolbar
 visible. Each visit can send up to two fresh photos to PimEyes.
 
-For a Home Screen launch, open [Mosaic](https://p3rciv3l.github.io/mosaic/?v=14)
+For a Home Screen launch, open [Mosaic](https://p3rciv3l.github.io/mosaic/?v=15)
 in iPad Safari, choose **Share → Add to Home Screen**, and leave **Open as Web App**
 on if offered. Launch the Mosaic icon and enter the current code from the Mac.
 Tap **Start camera** and **Connect**. If Safari shows a pairing reply, copy it,
@@ -121,7 +121,9 @@ The software cannot check consent or distinguish namesakes.
    uncertain. Verification, new terms, sign-in and report errors stop the run.
    Both live modes show “You are hard to find.” in red for 20 seconds
    after the last unsuccessful face search or when research finds no supported
-   name. Browser and connection errors do not trigger this message.
+   name. A fresh arrival after the previous face and torso have been gone for
+   0.6 seconds interrupts this message and starts a new visit. Browser and
+   connection errors do not trigger this message.
    The Mac shows each attempt. In preview mode the iPad also shows the reason,
    a 10-second walk-away countdown, and the start of the next visit.
 6. Leaving full screen keeps the mirror active. Keep Safari in the foreground.
