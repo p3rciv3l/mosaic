@@ -338,6 +338,16 @@ class PlaywrightTests(unittest.TestCase):
         self.assertEqual(self.search()['status'], 'downloaded')
         self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=1, pdf=1))
 
+    def test_results_overlay_can_outlast_click_timeout_without_a_second_search(self):
+        html = fixture(self.pdf).replace('<h2>', '<div><h2>').replace(
+            '</section>', '''</div><button>Generate Report</button>
+            <div role="dialog" style="position:fixed;inset:0;z-index:99">Loading</div></section>''').replace(
+            "show('section')", "show('section'); setTimeout(() => "
+            "document.querySelector('[role=dialog]').remove(), 3300)")
+        self.page.set_content(html)
+        self.assertEqual(self.search(timeout=6)['status'], 'downloaded')
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=1, pdf=1))
+
     def test_generate_report_waits_for_transient_duplicate_without_resubmitting(self):
         html = fixture(self.pdf).replace('</h2>',
             '</h2><button id="old" onclick="counts.wrong=true">Generate Report</button>').replace(
@@ -536,6 +546,15 @@ class PlaywrightTests(unittest.TestCase):
             'Best matches', "We Haven't Found Any Results With Your Face."))
         self.assertEqual(self.search(timeout=2)['status'], 'no_match')
         self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=0, pdf=0))
+
+    def test_no_results_during_loading_waits_for_the_final_state(self):
+        html = fixture(self.pdf).replace('Best matches', 'No matches found.').replace(
+            '<h2>', '<h2 aria-busy="true">').replace("show('section')",
+            "show('section'); setTimeout(() => {const h=document.querySelector('h2');"
+            "h.textContent='Best matches';h.removeAttribute('aria-busy')}, 350)")
+        self.page.set_content(html)
+        self.assertEqual(self.search()['status'], 'downloaded')
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=1, pdf=1))
 
     def test_public_site_error_stops_without_waiting_for_results_or_retrying(self):
         error = 'An unexpected error occurred. Please try again in a moment.'

@@ -29,6 +29,7 @@ DEVTOOLS_PORT = Path.home() / 'Library/Application Support/Google/Chrome/DevTool
 PICKER_TIMEOUT = 6
 SEARCH_START_TIMEOUT = 15
 REPORT_SETTLE_SECONDS = 1
+NO_RESULTS_SETTLE_SECONDS = 1
 GENERATE_REPORT = r'^generate report$'
 NO_RESULTS = re.compile(
     r"^(?:no (?:best )?(?:results?|match(?:es)?)(?: found)?|"
@@ -434,7 +435,8 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
         mark('fileSelected')
         deadline = time.monotonic() + timeout
         start_deadline = min(deadline, time.monotonic() + SEARCH_START_TIMEOUT)
-        empty_since = ambiguous_since = None
+        empty_since = ambiguous_since = notice_since = None
+        report_state = None
         require_results_scope = False
         waiting = 'Start Search'
         while time.monotonic() < (deadline if started else start_deadline):
@@ -474,10 +476,23 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                     continue
             elif empty.count():
                 mark('noResultsNotice')
+                waiting = 'confirmed no results'
+                # A loading placeholder can precede real results. Do not submit
+                # another photo while the page is busy or contradicts the notice.
+                now = time.monotonic()
+                if busy.count() or best.count():
+                    notice_since = None
+                elif notice_since is None:
+                    notice_since = now
+                if notice_since is None or now - notice_since < NO_RESULTS_SETTLE_SECONDS:
+                    wait_for_change(page, None, blockers, deadline)
+                    continue
+                mark('noResultsConfirmed')
                 log_notice(empty, NO_RESULTS, 'No-results notice detected.')
                 observe(force=True)
                 return result('no_match')
             elif not generated:
+                notice_since = None
                 waiting, target = 'visible results', best
                 headings = best.count()
                 if headings:
@@ -501,12 +516,12 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                         target = results_report(page, best, generate) if headings == 1 else None
                         scoped = target.count() if target is not None else 0
                         now = time.monotonic()
-                        if ambiguous_since is None or scoped == 1:
+                        if report_state != (count, headings, scoped):
+                            report_state = count, headings, scoped
                             decision = 'using results control' if scoped == 1 else 'waiting for one results control'
                             log('PIMEYES', f'Generate Report · {count} enabled · {headings} headings · '
                                 f'{scoped} in results · {decision}')
-                            if ambiguous_since is None:
-                                log('PIMEYES', f'Report controls · {report_layout(generate)}')
+                            log('PIMEYES', f'Report controls · {report_layout(generate)}')
                         if scoped != 1:
                             if ambiguous_since is None:
                                 ambiguous_since = now
@@ -518,6 +533,15 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                             continue
                         ambiguous_since = None
                     if count and unique(target, waiting):
+                        # A temporary dialog may cover the results for several seconds.
+                        # Only the actionability check can repeat, never the click.
+                        try:
+                            target.click(trial=True, timeout=250)
+                        except PlaywrightTimeout:
+                            mark('reportControlBlocked')
+                            continue
+                        if blockers.count() or not best.count():
+                            continue
                         if download.count() or create.count():
                             raise JobError('Unexpected prior PDF control. No retry.')
                         guard()
