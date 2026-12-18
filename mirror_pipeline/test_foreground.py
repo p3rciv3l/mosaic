@@ -36,7 +36,7 @@ class ForegroundTests(unittest.TestCase):
         self.assertEqual(primary([face],(640,360,3),live=True),(None,'low_resolution'))
         self.assertEqual(primary([face],(1280,720,3),live=True),(face,'steady'))
 
-    def stream(self, boxes, bodies=(), *, retry_at=None, snapshot=None, pause_until=0):
+    def stream(self, boxes, bodies=(), *, retry_at=None, snapshot=None, pause_until=0, timestamps=None):
         stop = threading.Event()
         retry = threading.Event()
         frame = np.random.default_rng(1).integers(80, 170, (500, 500, 3), dtype=np.uint8)
@@ -44,7 +44,7 @@ class ForegroundTests(unittest.TestCase):
         frames = iter(enumerate(boxes))
         def read():
             i, faces = next(frames)
-            clock.return_value = i/30
+            clock.return_value = timestamps[i] if timestamps else i/30
             reader.paused = i < pause_until
             tracker.return_value.rectangles.return_value = faces
             detector.return_value.detect.return_value = bodies(i) if callable(bodies) else list(bodies)
@@ -52,7 +52,7 @@ class ForegroundTests(unittest.TestCase):
                 retry.set()
             if i == len(boxes)-1:
                 stop.set()
-            return i/30, frame
+            return clock.return_value, frame
         reader = SimpleNamespace(read=read, origin=0, close=lambda:None)
         args = SimpleNamespace(foreground=True, source=reader, detector=None, clear_after=10,
                                capture=Config(dwell=.24, interval=.03, shots=5, dropout=.2),
@@ -152,6 +152,13 @@ class ForegroundTests(unittest.TestCase):
         events = self.stream([[MAIN]]*16 + [[]]*360 + [[MAIN]]*16,
                              [Person(.12,.16,.75,.82)])
         self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')], ['selected'])
+
+    def test_one_fps_empty_room_clears_but_a_transport_gap_does_not_count(self):
+        for gap, clears in [(1, 1), (4, 0)]:
+            with self.subTest(gap=gap):
+                stamps = [i/30 for i in range(16)] + [1+i*gap for i in range(12)]
+                events = self.stream([[MAIN]]*16 + [[]]*12, timestamps=stamps)
+                self.assertEqual(sum(e[0]=='cleared' for e in events), clears)
 
     def test_a_bystander_cannot_hold_the_departed_visit(self):
         from mirror_presence import Person

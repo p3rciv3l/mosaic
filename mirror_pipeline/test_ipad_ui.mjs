@@ -26,11 +26,11 @@ function mirrorBridge(){
   };
 }
 
-test('red title lasts ten seconds across heartbeats and the five-second cleanup',()=>{
+test('red title lasts twenty seconds across heartbeats and the five-second cleanup',()=>{
   const {notice,send,advance,sent,frameElement}=mirrorBridge();
   assert.equal(notice.tag,'h1');
   assert.equal(notice.style.color,'#ff191b');
-  assert.equal(notice.textContent,'Your face is hard to recognize.');
+  assert.equal(notice.textContent,'You are hard to find.');
   for(const phase of ['retrying','browser','blocked','picker_timeout','start_timeout']){
     send({visit:'a',phase});
     assert.ok(notice.hidden);
@@ -42,7 +42,7 @@ test('red title lasts ten seconds across heartbeats and the five-second cleanup'
   send({visit:'a',phase:'no_match'});
   advance(1000);
   send({phase:'wait_clear'});
-  advance(4999);
+  advance(14999);
   assert.equal(notice.hidden,false);
   advance(1);
   assert.equal(frameElement.style.mixBlendMode,'');
@@ -97,7 +97,7 @@ function shell(search='?preview=1',hash='',options={}){
     close(){}
   }
   const location={search,hash,pathname:'/mosaic/'};
-  const vm=createContext({document,navigator:{mediaDevices},location,RTCPeerConnection,
+  const vm=createContext({document,navigator:{mediaDevices,standalone:options.installed},location,RTCPeerConnection,
     history:{replaceState(){location.hash=''}},crypto:webcrypto,btoa,atob,TextDecoder,
     fetch:async()=>({ok:true,text:async()=>'<script>'}),
     window:{addEventListener(type,fn){events[type]=fn},RTCPeerConnection,
@@ -242,6 +242,50 @@ test('a rehearsal QR never arms a live Mac automatically',async()=>{
   assert.deepEqual(sent,[]);
 });
 
+test('Home Screen pairing handles a detached Safari reply and never requests fullscreen',async()=>{
+  const {run,node,document,events,opened}=shell('', '', {installed:true});
+  document.documentElement.requestFullscreen=()=>assert.fail('Unexpected Safari fullscreen');
+  node('input').value='A'.repeat(24);
+  await run('preview(current={})');
+  node('form').onsubmit({preventDefault(){}});
+  assert.equal(opened.length,1);
+  assert.equal(node('#reply').hidden,false);
+  const s=run('current');
+  s.popup=null;
+  const iv=webcrypto.getRandomValues(new Uint8Array(12));
+  const cipher=await webcrypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:Buffer.from('answer')},
+    s.key,Buffer.from('local reply'));
+  node('#answer').value=Buffer.concat([iv,new Uint8Array(cipher)]).toString('base64url');
+  await node('#answer').oninput();
+  assert.equal(s.pc.remoteDescription.sdp,'local reply');
+  assert.ok(node('#reply').hidden);
+  assert.equal(node('#answer').value,'');
+  s.channel.onmessage({data:JSON.stringify({mode:'live',phase:'paired',preview:false})});
+  assert.equal(node('#next span').textContent,'Start live');
+  node('form').onsubmit({preventDefault(){}});
+  await tick();
+  events.fullscreenchange();
+  assert.ok(s.active);
+  assert.ok(node('#window-controls').hidden);
+  assert.ok(node('#toggle').hidden);
+});
+
+test('the Mac pairing page gives a detached Home Screen app only the encrypted reply',async()=>{
+  const html=readFileSync(new URL('./static/pair.html',import.meta.url),'utf8');
+  const field={hidden:true},status={};
+  const vm=createContext({document:{querySelector:key=>key==='p'?status:field},window:{opener:null},
+    location:{hash:'#sealed-offer'},history:{replaceState(){}},
+    fetch:async(url,opts)=>{
+      assert.equal(url,'/pair');
+      assert.equal(opts.body,'sealed-offer');
+      return {ok:true,text:async()=>'sealed-answer'};
+    }});
+  await runInContext(html.split('<script>')[1].split('</script>')[0],vm);
+  assert.equal(field.hidden,false);
+  assert.equal(field.value,'sealed-answer');
+  assert.match(status.textContent,/paste/i);
+});
+
 test('pairing waits for Safari to return and fullscreen can be resumed without a second session',async()=>{
   const {run,node,sent,document,events,opened}=await scan('live');
   const root=document.documentElement;
@@ -265,34 +309,34 @@ test('pairing waits for Safari to return and fullscreen can be resumed without a
   assert.equal(opened.length,1);
 });
 
-test('test overlay follows three retries, departure, return, clear and next arrival',()=>{
+test('test overlay follows one retry, departure, return, clear and next arrival',()=>{
   const {run,node}=shell();
   run('current={active:true, live:true, preview:true}');
   run('showProgress(current,{status:"starting",remaining:10})');
   assert.match(node('#stage').textContent,/Tracking starts in 10 s/);
-  run('showProgress(current,{status:"retrying",remaining:5,retryReason:"no_match",visits:1,attempt:1,limit:4})');
+  run('showProgress(current,{status:"retrying",remaining:5,retryReason:"no_match",visits:1,attempt:1,limit:2})');
   assert.match(node('#stage').textContent,/No match · Retry in 5 s/);
   function show(status,attempt=1,empty=0,visits=1){
-    const data={status,attempt,limit:4,visits,empty,clearAfter:10,retryReason:'no_match'};
+    const data={status,attempt,limit:2,visits,empty,clearAfter:10,retryReason:'no_match'};
     run('showProgress(current,'+JSON.stringify(data)+')');
     return node('#visit').textContent+' / '+node('#stage').textContent;
   }
-  for(let i=1;i<=3;i++)assert.match(show('retrying',i),new RegExp('Retry '+i+' of 3 / No match'));
-  assert.match(show('no_match',4),/Leave the frame for 10 s/);
-  run('showProgress(current,{status:"no_match",attempt:4,limit:4,visits:1,tracking:"body",clearAfter:10})');
+  assert.match(show('retrying',1),/Retry 1 of 1 \/ No match/);
+  assert.match(show('no_match',2),/Leave the frame for 10 s/);
+  run('showProgress(current,{status:"no_match",attempt:2,limit:2,visits:1,tracking:"body",clearAfter:10})');
   assert.match(node('#visit').textContent,/Body in view/);
-  assert.match(show('revealed',4,9.9),/Clearing in 0.1 s/);
-  assert.match(show('revealed',4),/Back in view/);
-  show('revealed',4,9.9);
+  assert.match(show('revealed',2,9.9),/Clearing in 0.1 s/);
+  assert.match(show('revealed',2),/Back in view/);
+  show('revealed',2,9.9);
   assert.match(show('position'),/Visit 1 cleared · Next visit 2/);
-  assert.match(show('searching',1,0,2),/Visit 2 · Attempt 1 of 4/);
+  assert.match(show('searching',1,0,2),/Visit 2 · Attempt 1 of 2/);
 });
 
 test('installation mode ignores preview updates even when a search fails',()=>{
   const {run,node}=shell('');
   node('#progress').hidden=true;
   run('showProgress({active:true,live:true,preview:false},{status:"starting",remaining:10})');
-  run('showProgress({active:true,live:true},{status:"no_match",attempt:4,limit:4})');
+  run('showProgress({active:true,live:true},{status:"no_match",attempt:2,limit:2})');
   assert.equal(node('#progress').hidden,true);
   assert.equal(node('#stage').textContent,undefined);
 });
@@ -326,7 +370,7 @@ for(const [search,preview] of [['?preview=1',false],['',true]]){
     const channel=run('current.channel');
     channel.onmessage({data:JSON.stringify({phase:'paired',mode:'live',preview})});
     await run('enterMirror(current)');
-    channel.onmessage({data:JSON.stringify({diagnostics:{status:'complete',attempt:1,limit:4,visits:1}})});
+    channel.onmessage({data:JSON.stringify({diagnostics:{status:'complete',attempt:1,limit:2,visits:1}})});
     assert.equal(classes.has('preview'),preview);
     assert.equal(node('#toggle').hidden,!preview);
     assert.equal(node('#progress').hidden,!preview);

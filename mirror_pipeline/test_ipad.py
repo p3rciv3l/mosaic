@@ -301,7 +301,12 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
         receiver.display_view(Visit())
         self.assertEqual(receiver.timings, {})
 
-    async def test_four_fresh_attempts_then_wait_for_departure(self):
+    async def test_two_fresh_attempts_then_wait_for_departure(self):
+        for first in ('poor_quality', 'picker_timeout', 'start_timeout', 'no_match'):
+            with self.subTest(first=first):
+                await self.check_two_attempts(first)
+
+    async def check_two_attempts(self, first):
         with (patch('mirror_reveal.FACE_MODEL', Path(__file__)),
               patch('mirror_playwright.SessionBrowser'), tempfile.TemporaryDirectory() as folder,
               patch('mirror_reveal.RETRY_DELAY', 0)):
@@ -320,7 +325,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             errors = []
             def simulate(args, stopped, update):
                 try:
-                    for i, outcome in enumerate(('poor_quality', 'picker_timeout', 'start_timeout', 'no_match'), 1):
+                    for i, outcome in enumerate((first, 'no_match'), 1):
                         update('selected' if i == 1 else 'retake', [bytes([i])], 250, time.monotonic()-.25)
                         run = app.current
                         recorded.append(run.id)
@@ -339,14 +344,14 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                         if outcome == 'no_match':
                             run.timings['searchStarted'] = 1
                         if outcome.endswith('_timeout'):
-                            run.timings['pickerTimedOut' if i == 2 else 'startTimedOut'] = 2
+                            run.timings['pickerTimedOut' if outcome == 'picker_timeout' else 'startTimedOut'] = 2
                             app.fail(run, TimeoutError())
                         else:
                             app.session.search.return_value = {'status': outcome}
                             app.chrome(run)
                         self.assertFalse(photo.exists())
                         self.assertEqual((run.photos, run.hashes), ([], []))
-                        if i < 4:
+                        if i < 2:
                             self.assertEqual(run.phase, 'retrying')
                             self.assertTrue(receiver.retry.wait(1))
                             receiver.display_view(run)
@@ -372,8 +377,8 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                 watcher.join(1)
             if errors:
                 raise errors[0]
-            self.assertEqual(len(set(recorded)), 4)
-            self.assertEqual(receiver.submissions, 5)
+            self.assertEqual(len(set(recorded)), 2)
+            self.assertEqual(receiver.submissions, 3)
 
     async def test_uncertain_search_or_report_failure_never_schedules_a_retake(self):
         receiver = self.receiver()

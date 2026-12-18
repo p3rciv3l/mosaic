@@ -60,11 +60,19 @@ function showCamera(show){
 }
 toggle.onclick=()=>showCamera(!document.body.classList.contains('preview'));
 const next=$('#next'), label=$('#next span'), cancel=$('#cancel'), error=$('#error');
-const initial=$('#info').textContent;
-const liveNotice='Get verbal consent before entry. Each visit can send up to four photos to PimEyes and display a name and public findings, including on return. The operator can review each upload on the Mac for 2 minutes. Matches can be wrong.';
+const liveNotice='Get verbal consent before entry. Each visit can send up to two photos to PimEyes and display a name and public findings, including on return. The operator can review each upload on the Mac for 2 minutes. Matches can be wrong.';
 const startLabels={'live':'Start live','camera-demo':'Start rehearsal','local':'Start diagnostics'};
-const full=()=>document.fullscreenElement||document.webkitFullscreenElement||navigator.standalone||
-  matchMedia('(display-mode: standalone)').matches;
+const installed=()=>navigator.standalone||matchMedia('(display-mode: standalone)').matches;
+const full=()=>installed()||document.fullscreenElement||document.webkitFullscreenElement;
+if(installed()){
+  $('#info').textContent='Enter the pairing code shown on the Mac. Keep Mosaic open while the mirror is running.';
+}
+const initial=$('#info').textContent;
+const reply=$('#reply'), answer=$('#answer');
+function clearReply(){
+  reply.hidden=true;
+  answer.value='';
+}
 const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const encoder=new TextEncoder();
 let current=null;
@@ -150,6 +158,7 @@ async function sendStill(s,id){
 function fail(text,reason){
   const s=current;
   current=null;
+  clearReply();
   if(s){
     clearTimeout(s.timer); clearInterval(s.pings);
     try{
@@ -273,7 +282,9 @@ async function preview(s){
         error.textContent='The Mac is in a different mode. Check the mode before starting.';
         error.hidden=false;
       }
-      label.textContent=live?'Start live · full screen':'Enter full screen'; next.disabled=false;
+      label.textContent=installed()?(live?'Start live':'Start mirror'):
+        (live?'Start live · full screen':'Enter full screen');
+      next.disabled=false;
     }
     s.receive?.(s.latest);
   };
@@ -285,7 +296,7 @@ async function preview(s){
   await waitForIce(pc);
   s.key=await makeKey(code);
   s.payload=await encrypt(s.key,pc.localDescription.sdp);
-  s.html=(await html).replace('<script>','<script src="ipad-display.js?v=3"></script><script>');
+  s.html=(await html).replace('<script>','<script src="ipad-display.js?v=4"></script><script>');
   if(current!==s)return;
   clearTimeout(s.timer);
   label.textContent=s.requested?startLabels[s.requested]:'Connect'; next.disabled=false;
@@ -360,19 +371,30 @@ function connect(s){
   next.disabled=true; label.textContent='Connecting…';
   s.startRequested=!!s.requested;
   s.popup=window.open(s.origin+'/pair#'+s.payload,'mosaic-pair','popup,width=440,height=300');
-  if(!s.popup)return fail('Allow pop-ups for this page in Safari, then try again.');
+  // iPadOS may open the LAN pairing page in a separate Safari window
+  // without an opener. That page can still return the encrypted reply by hand.
+  if(installed())reply.hidden=false;
+  else if(!s.popup)return fail('Allow pop-ups for this page in Safari, then try again.');
   s.timer=setTimeout(()=>{if(current===s)fail('Cannot reach the Mac. Check local network access and Wi-Fi, then scan its latest code.')},linkTimeout);
 }
-window.addEventListener('message',async e=>{
-  const s=current;
-  if(!s?.popup || s.popup!==e.source || e.origin!==s.origin || s.answered)return;
+async function acceptAnswer(s,encrypted){
+  if(!s||s!==current||s.answered)return;
   s.answered=true;
   try{
-    if(typeof e.data?.answer!=='string')throw Error();
-    if(!s.popup.closed)s.popup.close();
-    const sdp=await decrypt(s.key,e.data.answer);
+    if(typeof encrypted!=='string')throw Error();
+    if(s.popup&&!s.popup.closed)s.popup.close();
+    const sdp=await decrypt(s.key,encrypted);
+    if(current!==s)return;
+    clearReply();
     await s.pc.setRemoteDescription({type:'answer',sdp});
   }catch{if(current===s)fail('Pairing failed. Scan the newest QR code on your Mac.')}
+}
+answer.oninput=()=>{
+  if(!reply.hidden && current?.key && answer.value.trim())return acceptAnswer(current,answer.value.trim());
+};
+window.addEventListener('message',e=>{
+  const s=current;
+  if(s?.popup && s.popup===e.source && e.origin===s.origin)return acceptAnswer(s,e.data?.answer);
 });
 let pendingScan=!!scanned;
 function prepareCamera(simple=false){

@@ -4,7 +4,7 @@
   let send;
   // Use the mirror's h1 typography without creating a name or a paint receipt.
   const notice=document.createElement('h1');
-  notice.textContent='Your face is hard to recognize.';
+  notice.textContent='You are hard to find.';
   notice.style.color='#ff191b';
   notice.setAttribute('role','status');
   notice.hidden=true;
@@ -17,7 +17,7 @@
   }
   function updateNotice({mode,visit,phase,name}){
     // The Mac releases the finished run after five seconds. Keep the notice
-    // for the rest of its ten seconds while that visitor is still present.
+    // for the rest of its twenty seconds while that visitor is still present.
     if(mode==='live' && !name && phase==='wait_clear' && !visit)return;
     if(mode!=='live' || name || !visit || !['no_match','poor_quality','complete'].includes(phase)){
       clearNotice();
@@ -28,7 +28,7 @@
     shownVisit=visit;
     notice.hidden=false;
     window.frameElement.style.mixBlendMode='normal';
-    timer=setTimeout(clearNotice,10000);
+    timer=setTimeout(clearNotice,20000);
   }
   window.EventSource=class {
     constructor(){

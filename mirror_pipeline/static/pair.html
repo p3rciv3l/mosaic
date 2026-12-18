@@ -5,10 +5,12 @@
 <meta name="referrer" content="no-referrer">
 <title>Mosaic · Pairing</title>
 <style>
-body{margin:0;background:#0b0b0b;color:#fafafa;min-height:100dvh;display:grid;place-items:center;font:500 21px/1.3 Helvetica,Arial,sans-serif;letter-spacing:-.04em}
+body{margin:0;background:#0b0b0b;color:#fafafa;min-height:100dvh;display:grid;place-items:center;align-content:center;font:500 21px/1.3 Helvetica,Arial,sans-serif;letter-spacing:-.04em}
 p{max-width:26em;margin:8vw}
+textarea{width:80vw;max-width:36em;font:16px monospace;padding:12px;background:#191919;color:white;border:1px solid #555}
 </style>
 <p>Connecting to your Mac…</p>
+<textarea hidden readonly aria-label="Pairing reply" rows="3"></textarea>
 <script>
 (async()=>{
   // A separate, same-origin tab forwards only encrypted WebRTC descriptions.
@@ -17,17 +19,26 @@ p{max-width:26em;margin:8vw}
   history.replaceState(null,'','/pair');
   const target='https://p3rciv3l.github.io';
   const status=document.querySelector('p');
-  if(!window.opener || !payload){
+  if(!payload){
     status.textContent='Return to Mosaic in Safari and allow pop-ups to connect.';
     return;
   }
   try {
     const response=await fetch('/pair',{method:'POST',body:payload});
     if(!response.ok)throw Error();
-    window.opener.postMessage({answer:await response.text()},target);
+    const answer=await response.text();
+    if(!window.opener){
+      const box=document.querySelector('textarea');
+      status.textContent='Copy this pairing reply, return to Mosaic, and paste it into the reply field.';
+      box.value=answer;
+      box.hidden=false;
+      box.onclick=()=>box.select();
+      return;
+    }
+    window.opener.postMessage({answer},target);
     status.textContent='Connected. Return to the Mosaic tab.';
   }catch{
-    window.opener.postMessage({failed:true},target);
+    window.opener?.postMessage({failed:true},target);
     status.textContent='Return to Mosaic and scan the latest code on the Mac.';
   }
   setTimeout(()=>window.close(),120);

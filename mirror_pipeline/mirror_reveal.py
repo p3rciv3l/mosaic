@@ -33,7 +33,7 @@ from reveal_sources import MAX_REPORT, Page, read_report, space, warm_reader
 
 STATIC = Path(__file__).resolve().with_name('static')
 NAME_TARGET_MS = 45_000
-MAX_ATTEMPTS = 4
+MAX_ATTEMPTS = 2
 
 
 def retry_remaining(run, now):

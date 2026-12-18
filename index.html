@@ -6,12 +6,16 @@
 <meta name="theme-color" content="#0b0b0b">
 <meta name="referrer" content="no-referrer">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Mosaic">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <meta name="mobile-web-app-capable" content="yes">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>Mosaic · iPad</title>
 <link rel="icon" href="mosaic.svg" type="image/svg+xml">
+<link rel="manifest" href="mosaic.webmanifest?v=14">
+<link rel="apple-touch-icon" sizes="180x180" href="mosaic-180.png">
 <link rel="stylesheet" href="ipad.css?v=7">
-<script defer src="ipad.js?v=13"></script>
+<script defer src="ipad.js?v=14"></script>
 </head>
 <body>
 <div id="setup">
@@ -27,6 +31,9 @@
     <p id="info">Run <strong>mosaic</strong> on your Mac. Scan the QR code with your iPad or enter the code below.</p>
     <label id="key">Pairing code
       <input type="text" aria-label="Pairing code" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Enter code from Mac" maxlength="40">
+    </label>
+    <label id="reply" hidden>If Safari gave you a pairing reply
+      <input id="answer" type="text" placeholder="Paste reply here" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="32768">
     </label>
     <button type="submit" id="next"><span>Start camera</span><svg viewBox="0 0 36 32" aria-hidden="true"><path d="M1 16H33M19 2L33 16 19 30" fill="none" stroke="currentColor" stroke-width="3"/></svg></button>
     <div id="error" role="alert" hidden></div>

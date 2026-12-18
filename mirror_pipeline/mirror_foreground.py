@@ -149,7 +149,9 @@ def _track(args, stop, update, tracker, bodies):
         if active is not None:
             # A returning face on the deadline must start a new visit. A
             # stalled feed, in contrast, cannot prove continuous absence.
-            if now-last > .6:
+            # WebRTC can deliver a static, empty scene at 1 fps. Allow a
+            # little jitter but never count a paused link or a long gap.
+            if now-last > 1.5 or getattr(reader, 'paused', False):
                 missing = None
             if missing is not None and now-missing + 1e-9 >= timeout:
                 gate.reset()

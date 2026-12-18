@@ -27,7 +27,7 @@ from mirror_reveal import MAX_ATTEMPTS, Installation, background, retry_remainin
 from reveal_codex import JobError
 from mirror_terminal import Console, log
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=13'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=14'
 START_DELAY = 10
 LINK_TIMEOUT = 30
 PORT = 8879
@@ -658,7 +658,7 @@ class Station:
             if self.live_app:
                 html = html.replace('<details id="uploads" hidden>', '<details id="uploads">')
                 html = html.replace('Wireless rehearsal', 'Live visits').replace(
-                    'Fictional results only.', 'Verbal consent before entry. Up to four automatic searches per visit.')
+                    'Fictional results only.', 'Verbal consent before entry. Up to two automatic searches per visit.')
             return web.Response(text=html, content_type='text/html')
         if request.path == '/qr':
             if self.visit:
