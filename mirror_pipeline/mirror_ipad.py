@@ -23,13 +23,48 @@ from qrcode.image.svg import SvgPathImage
 
 from mirror_reveal import MAX_ATTEMPTS, Installation, background, settings, warm_reader
 from reveal_codex import JobError
+from mirror_terminal import Console, log
 
 SITE = 'https://p3rciv3l.github.io/mosaic/?v=7'
 PORT = 8879
 STATIC = Path(__file__).resolve().with_name('static')
 PAIR_TTL = 15 * 60
 OPERATOR_TIMINGS = ('selected', 'pickerRequested', 'pickerTimedOut', 'fileSelected',
-                    'startTimedOut', 'searchStarted', 'resultsVisible', 'reportRequested', 'pdfVerified')
+                    'startTimedOut', 'searchStarted', 'resultsVisible', 'reportRequested', 'pdfVerified',
+                    'report', 'firstSource', 'firstDiscovery', 'firstFactPainted')
+
+
+def prepare_detectors():
+    """Fetch the two version-checked models on a new installation."""
+    from mirror_capture import (DEFAULT_MODEL, MODEL_URL, MODEL_SHA256, FACE_MODEL,
+                                FACE_URL, FACE_SHA256, download_model)
+    for path, url, checksum in ((DEFAULT_MODEL, MODEL_URL, MODEL_SHA256),
+                                (FACE_MODEL, FACE_URL, FACE_SHA256)):
+        if not path.exists():
+            print(f'Downloading {path.name}…', flush=True)
+            download_model(path, url, checksum)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
+            raise ValueError(f'Unexpected detector checksum for {path.name}.')
+
+
+def check_setup():
+    """Exercise the pipeline with local fixtures only. Keep any active pairing intact."""
+    import unittest
+    args = settings(['--source', 'ipad', '--live', '--playwright'])
+    log('CHECK', f'Testing visits, PDF parsing and {args.workers}-worker research with local fixtures.')
+    checks = unittest.defaultTestLoader.loadTestsFromNames([
+        'test_terminal',
+        'test_ipad.PeerTests.test_prearranged_session_needs_live_entry_and_one_fresh_selection_per_visit',
+        'test_research_latency.ReportTests.test_luna_gets_source_text_and_only_the_matched_credit_without_web_search',
+        'test_research_latency.SchedulingTests.test_one_good_source_launches_eight_and_a_line_arrives_before_the_rest',
+        'test_continuous_research',
+    ])
+    if not unittest.TextTestRunner(buffer=True).run(checks).wasSuccessful():
+        raise SystemExit('Local checks failed.')
+    print('Local pipeline checks passed. No camera, live search or model call was used.')
+    if subprocess.run(['codex', 'login', 'status'], capture_output=True).returncode:
+        raise SystemExit('Run codex login before live research.')
+    print('Codex CLI is signed in. Real provider access is checked during a live visit.')
 
 
 def wifi_address():
@@ -288,7 +323,7 @@ class WirelessVisit:
                 self.last_outcome = status
         elif status == 'retrying' and self.retry.is_set():
             status = 'recapturing'
-        elif status in ('blocked', 'no_match', 'poor_quality', 'picker_timeout', 'start_timeout'):
+        elif status in ('blocked', 'no_match', 'poor_quality', 'picker_timeout', 'start_timeout', 'complete'):
             self.last_outcome = status
         elif not run and self.last_visit and not self.last_outcome:
             self.last_outcome = 'not_shown'
@@ -461,17 +496,37 @@ class Station:
                 raise web.HTTPConflict()
             img = qrcode.make(self.site + '#' + self.code, image_factory=SvgPathImage)
             return web.Response(body=img.to_string(), content_type='image/svg+xml')
-        if self.visit:
-            frames = self.visit.frames
-            progress = self.visit.diagnostics()
-            if self.visit.left:
-                progress['reason'] = 'left'
-            return web.json_response(dict(size=frames.size,
-                                          attempts=self.visit.submissions, outcome=self.visit.last_outcome,
-                                          timings=self.visit.timings,
-                                          painted=self.visit.painted, count=frames.received,
-                                          skipped=frames.overwritten, **progress))
-        return web.json_response(dict(code=self.code, stamp=self.stamp, site=self.site))
+        if not self.visit:
+            return web.json_response(dict(code=self.code, stamp=self.stamp, site=self.site))
+        return web.json_response(self.status())
+
+    def status(self):
+        visit = self.visit
+        if not visit:
+            return {}
+        frames = visit.frames
+        progress = visit.diagnostics()
+        if self.live_app:
+            run = self.live_app.current
+            progress.update(workers=self.live_app.args.workers, activeWorkers=0)
+            if run:
+                with run.lock:
+                    progress['elapsed'] = run.elapsed()
+                    pool = run.research
+                    if pool:
+                        progress['activeWorkers'] = pool.active_agents
+                        failures = [task['kind'] for task in run.tasks.values()
+                                    if task['status'] not in ('queued', 'running', 'done', 'skipped', 'cancelled')]
+                        progress['research'] = dict(
+                            jobs=pool.jobs, peak=pool.peak_agents,
+                            lines=sum('paintedAt' in fact for fact in run.visible_facts()),
+                            errors=len(failures),
+                            workerErrors=sum(kind in ('name', 'full', 'discovery') for kind in failures))
+        if visit.left:
+            progress['reason'] = 'left'
+        return dict(size=frames.size, attempts=visit.submissions, outcome=visit.last_outcome,
+                    timings=visit.timings, painted=visit.painted, count=frames.received,
+                    skipped=frames.overwritten, **progress)
 
 
 @web.middleware
@@ -502,7 +557,13 @@ async def serve(host, diagnostic, launch, live_app=None, preview=False):
         print(f'Mosaic · open {url} on this Mac for the QR code. Ctrl+C stops.', flush=True)
         if launch:
             subprocess.run(['open', '-a', 'Google Chrome', url], check=True)
-        await station.finished.wait()
+        console = Console()
+        while not station.finished.is_set():
+            console.update(station.status(), time.monotonic())
+            try:
+                await asyncio.wait_for(station.finished.wait(), timeout=.2)
+            except asyncio.TimeoutError:
+                pass
     finally:
         for runner in reversed(runners):
             await runner.cleanup()
@@ -514,12 +575,25 @@ if __name__ == '__main__':
     parser.add_argument('--preview', action='store_true', help='Show a mirrored camera feed on the iPad for testing')
     parser.add_argument('--address', help='Mac Wi-Fi IPv4 address, automatically detected by default')
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--check', action='store_true', help='Verify setup without starting a live visit')
     modes.add_argument('--select-only', action='store_true', help='Show camera diagnostics instead of a reveal')
     modes.add_argument('--live-visits', action='store_true',
                        help='I will obtain verbal consent before each arrival for automatic capture, '
                             'PimEyes search, public display and in-session redisplay.')
     options = parser.parse_args()
-    settings(['--source', 'ipad'])  # check both local detectors before offering a code
+    try:
+        log('SETUP', 'Checking face and body detectors…')
+        prepare_detectors()
+        log('SETUP', 'Both detectors verified.')
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f'Could not prepare camera models. {exc}') from None
+    if options.check:
+        try:
+            check_setup()
+        except FileNotFoundError as exc:
+            raise SystemExit(f'Missing setup dependency. {exc}') from None
+        raise SystemExit(0)
+    settings(['--source', 'ipad'])
     live = None
     try:
         ip = ipaddress.IPv4Address(options.address or wifi_address())
@@ -527,10 +601,14 @@ if __name__ == '__main__':
             raise ValueError('Choose your Mac Wi-Fi address')
         if options.live_visits:
             live = Installation(settings(['--source', 'ipad', '--live', '--playwright']))
-            print('LIVE · Obtain verbal consent before anyone enters view. '
-                  'Allow the connection in regular Chrome if prompted.', flush=True)
+            log('LIVE', 'Obtain verbal consent before anyone enters view. '
+                'Allow the connection in regular Chrome if prompted.')
+            log('CHROME', 'Connecting to signed-in Chrome and checking PimEyes…')
             live.session.prepare(live.shutdown)
+            log('CHROME', 'PimEyes upload controls found. Keep the search tab open.')
             background(warm_reader)
+            log('RESEARCH', f'Up to {live.args.workers} {live.args.model} workers ready. '
+                'A verified PDF starts source checks. A supported name starts parallel discovery.')
         asyncio.run(serve(str(ip), options.select_only, options.open, live, options.preview))
     except KeyboardInterrupt:
         pass

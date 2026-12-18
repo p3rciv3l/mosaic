@@ -341,6 +341,8 @@ class Installation:
                     follow(self.args, stop, update)
             phase = 'finished'
         except Exception as exc:
+            if stop.is_set():
+                return
             print(f'Camera stopped ({type(exc).__name__}). Check the device and camera access.', flush=True)
             phase = 'camera_error'
         with self.lock:

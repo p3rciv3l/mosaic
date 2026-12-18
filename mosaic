@@ -1,0 +1,106 @@
+#!/bin/zsh
+# Start the wireless installation in the foreground, or manage this checkout's receiver.
+set -eu
+cd -- "${0:A:h}/mirror_pipeline"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+
+usage() {
+  cat <<'HELP'
+mosaic             Start live visits with a silent iPad display
+mosaic --preview   Start live visits with camera and visit diagnostics on the iPad
+mosaic --rehearse  Run the local fictional rehearsal
+mosaic check       Verify setup and the research workflow without a live search
+mosaic status      Check the current session
+mosaic stop        End this session and disconnect the iPad
+
+Live modes can send up to four fresh photos per visit to PimEyes.
+Verified reports start public research with up to eight parallel workers.
+Obtain verbal consent before anyone enters view. Keep Terminal open.
+HELP
+}
+if (( $# > 1 )); then usage >&2; exit 2; fi
+mode=${1:-live}
+case "$mode" in
+  live) flags=(--live-visits); requested='live' ;;
+  --preview|preview) flags=(--live-visits --preview); requested='live preview' ;;
+  --rehearse|rehearse) flags=(); requested='fictional rehearsal' ;;
+  status|stop|check) ;;
+  --help|-h|help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+if [[ "$mode" != status && "$mode" != stop ]] && ! command -v uv >/dev/null; then
+  print -u2 'Install uv from https://docs.astral.sh/uv/ and run Mosaic again.'
+  exit 1
+fi
+if [[ "$mode" == check ]]; then
+  exec uv run --locked python -Bu mirror_ipad.py --check
+fi
+
+url=http://127.0.0.1:8879/
+pid=$(/usr/sbin/lsof -nP -tiTCP:8879 -sTCP:LISTEN 2>/dev/null || true)
+if [[ -n "$pid" ]]; then
+  # Only manage our own Python process, even if another app uses this port.
+  if [[ "$pid" != <-> ]] || ! /usr/sbin/lsof -a -d cwd -p "$pid" -Fn 2>/dev/null | grep -Fxq "n$PWD"; then
+    print -u2 'Port 8879 is in use by another process. Nothing was changed.'
+    exit 1
+  fi
+  process=$(/bin/ps -p "$pid" -o command=)
+  case "$process" in
+    *' mirror_ipad.py --live-visits --preview --open') running='live preview' ;;
+    *' mirror_ipad.py --live-visits --open') running='live' ;;
+    *' mirror_ipad.py --open') running='fictional rehearsal' ;;
+    *) print -u2 'Unrecognized receiver on port 8879. Nothing was changed.'; exit 1 ;;
+  esac
+  if [[ "$mode" == stop ]]; then
+    /bin/kill -INT "$pid"
+    for _ in {1..60}; do
+      if ! /bin/kill -0 "$pid" 2>/dev/null; then print 'Mosaic stopped.'; exit 0; fi
+      sleep .1
+    done
+    print -u2 'Shutdown requested. Run mosaic status to check.'
+    exit 1
+  fi
+  print "Mosaic is running in $running mode. $url"
+  if [[ "$mode" == status ]]; then
+    exec .venv/bin/python -Bu mirror_terminal.py "$url" --once
+  fi
+  if [[ "$requested" != "$running" ]]; then
+    print -u2 "Mode unchanged. To switch to $requested, run mosaic stop first."
+    exit 1
+  fi
+  print 'Reopening the current dashboard.'
+  print 'Following the running session. Ctrl+C leaves this view. Use mosaic stop to end the session.'
+  /usr/bin/open -a 'Google Chrome' "$url"
+  exec .venv/bin/python -Bu mirror_terminal.py "$url"
+fi
+
+if [[ "$mode" == status || "$mode" == stop ]]; then
+  print 'Mosaic is stopped.'
+  exit 0
+fi
+if (( ${#flags} )); then
+  print 'LIVE · Checking Codex login and regular Chrome. A visit can use up to four searches.'
+  if ! command -v codex >/dev/null; then
+    print -u2 'Install the Codex CLI and run codex login to enable research.'
+    exit 1
+  fi
+  if ! codex login status >/dev/null 2>&1; then
+    print -u2 'Sign in with codex login before starting live research.'
+    exit 1
+  fi
+  if ! /usr/bin/nc -z 127.0.0.1 9222 >/dev/null 2>&1; then
+    /usr/bin/open -a 'Google Chrome'
+    print 'Waiting for regular Chrome. If needed, enable debugging at chrome://inspect/#remote-debugging.'
+    for _ in {1..60}; do
+      /usr/bin/nc -z 127.0.0.1 9222 >/dev/null 2>&1 && break
+      sleep 1
+    done
+    if ! /usr/bin/nc -z 127.0.0.1 9222 >/dev/null 2>&1; then
+      print -u2 'Chrome debugging is unavailable on port 9222. Enable it and run Mosaic again.'
+      exit 1
+    fi
+  fi
+fi
+print 'Scan the Mac QR code with the iPad on the same Wi-Fi. Keep this window open. Ctrl+C stops Mosaic.'
+exec uv run --locked python -Bu mirror_ipad.py "${flags[@]}" --open

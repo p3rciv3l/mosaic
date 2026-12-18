@@ -6,6 +6,7 @@
 
 | Stage | Entry points |
 | --- | --- |
+| Mac launch, status and shutdown | Root `mosaic`, `mirror_terminal.py` |
 | Wireless rehearsal | `mirror_ipad.py`, `static/pair.html`, `static/wireless.html`, root `index.html` and `ipad*.js` |
 | Visit, consent, cancellation and local event stream | `mirror_reveal.py` |
 | Frame reader, stability and selection | `mirror_capture.py`, `mirror_presence.py`, `mirror_live.py`, wireless `mirror_foreground.py` |
@@ -34,7 +35,7 @@ a hard visit limit.
 ## Checks from this directory
 
 ```sh
-uv run --locked --offline python -B -m unittest test_ipad test_foreground test_live_feed test_presence test_visual_absence test_reveal test_session_browser test_return_visits test_candidate_ranking test_continuous_research test_research_latency
+uv run --locked --offline python -B -m unittest test_terminal test_ipad test_foreground test_live_feed test_presence test_visual_absence test_reveal test_session_browser test_return_visits test_candidate_ranking test_continuous_research test_research_latency
 node --test test_ipad_ui.mjs test_reveal_ui.mjs test_choose_frame.mjs
 uv run --locked --offline python -B benchmark_research.py
 ```

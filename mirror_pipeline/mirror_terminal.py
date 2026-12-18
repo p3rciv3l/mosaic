@@ -1,0 +1,160 @@
+"""Operator event stream. Only anonymous counters and stage labels are printed."""
+
+import argparse
+import json
+import time
+from urllib.request import urlopen
+
+STAGES = {
+    'waiting': 'Scan the QR in Safari on the iPad.',
+    'Connecting': 'Pairing the iPad over Wi-Fi.',
+    'paired': 'Video connected. Tap full screen on the iPad to start.',
+    'opening': 'Loading face and body trackers.',
+    'position': 'Ready for the next visitor.',
+    'face_camera': 'Waiting for a clear, front-facing view.',
+    'multiple': 'Two faces compete. Move the intended visitor closer.',
+    'low_resolution': 'Waiting for more detail. Improve the light or move closer.',
+    'steady': 'Face detected. Checking stability.',
+    'capturing': 'Checking the full-resolution photo.',
+    'intake': 'Preparing the selected photo.',
+    'browser': 'Preparing Chrome.',
+    'opening_picker': 'Waiting for the upload picker.',
+    'uploaded': 'Photo selected. Waiting for Start Search.',
+    'searching': 'Waiting for search results.',
+    'results': 'Results page loaded. Checking report availability.',
+    'report_pending': 'Waiting for PimEyes to generate the PDF.',
+    'reading': 'Reading public source links from the verified PDF.',
+    'research': 'Checking public sources and supporting evidence.',
+    'sending': 'Sending the result. Waiting for the iPad to confirm display.',
+    'revealed': 'iPad confirmed the name is on screen.',
+    'retrying': 'Retry scheduled in 2 seconds.',
+    'recapturing': 'Waiting for a new steady photo of the same visitor.',
+    'no_match': 'No usable match.',
+    'poor_quality': 'Photo rejected for quality.',
+    'picker_timeout': 'Chrome did not open the picker.',
+    'start_timeout': 'Start Search never became available.',
+    'blocked': 'Attempt stopped. See the browser error above. No automatic retry.',
+    'wait_clear': 'Waiting for departure.',
+    'not_shown': 'Visit ended without a display confirmation.',
+    'complete': 'Source checks ended without a supported name. Nothing to display.',
+    'Fictional reveal': 'Local rehearsal displayed.',
+}
+TERMINAL = {'no_match', 'poor_quality', 'picker_timeout', 'start_timeout'}
+GUIDANCE = {'steady', 'position', 'multiple', 'face_camera', 'low_resolution'}
+MILESTONES = {
+    'selected': 'Frame selected',
+    'fileSelected': 'Photo selected in Chrome',
+    'searchStarted': 'Search started',
+    'resultsVisible': 'Results visible',
+    'reportRequested': 'PDF requested',
+    'pdfVerified': 'PDF verified',
+    'report': 'Report parsed',
+    'firstSource': 'First source read',
+    'firstDiscovery': 'Parallel discovery started',
+    'firstFactPainted': 'First finding displayed on iPad',
+}
+
+
+def log(label, text):
+    print(f'{time.strftime("%H:%M:%S")}  {label:<10}  {text}', flush=True)
+
+
+class Console:
+    def __init__(self):
+        self.stage = self.visit = self.research = None
+        self.last_video = self.last_hint = None
+        self.last_count = self.countdown = 0
+        self.reported = set()
+
+    def update(self, state, now):
+        stage = state.get('status', 'waiting')
+        timings = state.get('timings', {})
+        if stage == 'searching' and 'resultsVisible' in timings:
+            stage = 'results'
+        visit = state.get('visits', 0)
+        attempt = state.get('attempt', 1)
+        key = (visit, attempt)
+        if visit and key != self.visit and stage not in GUIDANCE:
+            self.visit = key
+            self.research = self.stage = None
+            self.reported.clear()
+            log('VISIT', f'{visit}  ·  attempt {attempt} of {state["limit"]}')
+        # Very short stages may finish between polls. Keep their elapsed times
+        # available both here and when an operator joins via mosaic status.
+        if visit and key == self.visit:
+            for field, label in MILESTONES.items():
+                if field in timings and field not in self.reported:
+                    self.reported.add(field)
+                    log('TIMING', f'{label} at +{timings[field]:.2f} s.')
+        if stage != self.stage and (stage not in GUIDANCE or self.last_hint is None or now-self.last_hint >= 1):
+            self.stage = stage
+            if stage in GUIDANCE:
+                self.last_hint = now
+            cause = STAGES.get(state.get('retryReason'), '')
+            detail = STAGES.get(stage, stage.replace('_', ' ').capitalize())
+            if stage in TERMINAL and attempt == state.get('limit'):
+                detail += ' Retry limit reached. Waiting for departure.'
+            if stage == 'revealed' and state.get('painted') is not None:
+                detail += f' +{state["painted"]/1000:.2f} s from the steady frame.'
+            log('STAGE', (cause + ' ' + detail).strip())
+
+        empty = int(state.get('empty', 0))
+        tracking = state.get('tracking')
+        if empty != self.countdown:
+            self.countdown = empty
+            if empty:
+                log('DEPARTURE', f'Out of view {empty} / {state["clearAfter"]:g} s.')
+            elif tracking in ('body', 'face'):
+                log('RETURN', 'Visitor back in view. Keeping this visit.')
+            else:
+                log('CLEARED', 'Previous visit cleared. Ready for a fresh visitor.')
+        if state.get('research') is not None:
+            stats = state['research']
+            summary = (state['activeWorkers'], stats['jobs'], stats['lines'], stats['peak'],
+                       stats['errors'], stats.get('workerErrors', 0))
+            if summary != self.research:
+                previous_errors = self.research[-1] if self.research else 0
+                self.research = summary
+                active, jobs, lines, peak, errors, worker_errors = summary
+                log('RESEARCH', f'{active}/{state["workers"]} workers active  ·  peak {peak}  ·  '
+                                f'jobs outstanding {jobs}  ·  lines displayed {lines}  ·  '
+                                f'source errors {errors-worker_errors}  ·  worker errors {worker_errors}')
+                if worker_errors and not previous_errors:
+                    log('CHECK', 'A research worker failed. Check Codex login, model access and usage limits.')
+        if not state.get('size'):
+            self.last_video = None
+            return
+        if self.last_video is None or now-self.last_video >= 10:
+            count = state['count']
+            fps = '' if self.last_video is None else f'  ·  {(count-self.last_count)/(now-self.last_video):.1f} fps'
+            self.last_video, self.last_count = now, count
+            elapsed = f' +{state["elapsed"]:.1f} s' if 'elapsed' in state else ''
+            log('VIDEO', f'{state["size"]}{fps}  ·  {count} frames  ·  {state.get("skipped", 0)} skipped  ·  '
+                         f'faces {state.get("visible", 0)}  ·  tracking {tracking or "idle"}  ·  '
+                         f'{stage.replace("_", " ")}{elapsed}')
+
+
+def follow(url, once):
+    console = Console()
+    while True:
+        try:
+            with urlopen(url+'status', timeout=3) as response:
+                state = json.load(response)
+        except (OSError, ValueError):
+            log('SESSION', 'Receiver disconnected.')
+            return
+        console.update(state, time.monotonic())
+        if once:
+            return
+        time.sleep(.3)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('url')
+    parser.add_argument('--once', action='store_true')
+    options = parser.parse_args()
+    try:
+        follow(options.url, options.once)
+    except KeyboardInterrupt:
+        pass

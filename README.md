@@ -5,6 +5,31 @@
 Mosaic pairs an iPad front camera with a Mac over Wi-Fi. The iPad draws the
 mirror while the Mac selects a steady frame. No microphone is used.
 
+## One-command startup
+
+Run **`mosaic`** in Terminal on the configured Mac. Allow the connection in
+regular Chrome if prompted. Scan the QR with the iPad, then tap **Start camera**,
+**Connect** and **Start live · full screen**. Get verbal consent before anyone
+enters view. Each visit can send up to four fresh photos to PimEyes.
+
+Keep Terminal open. It shows pairing, video health, visit and attempt numbers,
+search and PDF timings, research activity, display confirmations and departure.
+A verified report starts source checks. A supported name starts up to eight
+parallel research workers automatically. No match means there is no report
+to research. Closing the iPad tab or pressing Ctrl+C ends the live session.
+
+| Command | Use |
+| --- | --- |
+| `mosaic` | Live installation with the camera preview and test messages hidden |
+| `mosaic --preview` | Same live pipeline with the iPad camera and test overlay visible |
+| `mosaic --rehearse` | Local rehearsal with fictional results |
+| `mosaic status` | Check the current session from another Terminal window |
+| `mosaic stop` | Disconnect the iPad and stop the current receiver |
+| `mosaic check` | Check setup and test the research scheduler locally without uploading a photo |
+
+Running the same command again opens the current dashboard and follows its
+progress. Stop the receiver before changing modes.
+
 | Mac launcher | What happens after full screen starts |
 | --- | --- |
 | **Start Wireless.command** | Local rehearsal with fictional results. No photo upload or saved captures. |
@@ -78,10 +103,14 @@ The software cannot check consent or distinguish namesakes.
 
 ## Set up the Mac
 
-Install [uv](https://docs.astral.sh/uv/). Run commands from `mirror_pipeline/`.
-Install dependencies with `uv sync --locked`.
-If either detector is missing from `models/`, run
-`uv run --locked python mirror_capture.py --download-model`.
+Install [uv](https://docs.astral.sh/uv/), regular Google Chrome and the Codex CLI.
+Run `codex login`, sign in to PimEyes and enable Chrome debugging on port 9222.
+From the repository root run `./mosaic check` or `./mosaic`. Dependencies are
+installed from the lockfile and missing detector models are downloaded and
+verified at startup. To run from any directory, add a link on your PATH once
+with `mkdir -p ~/.local/bin && ln -s "$PWD/mosaic" ~/.local/bin/mosaic`.
+Keep the folder in place after linking. The standalone Python commands below
+run from `mirror_pipeline/`.
 
 ## Rehearse locally
 

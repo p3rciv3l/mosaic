@@ -55,6 +55,7 @@ const instructions={
   handoff:['Checking movement','Keeping the screen clear while the foreground changes.'],
   reading:['Reading report','Stay in view.'],
   research:['Checking sources','Stay in view. The iPad will show verified results.'],
+  complete:['No supported name','Source checks finished without enough evidence to display a name.'],
   revealed:['On screen','The iPad confirmed the name was displayed.'],
   blocked:['Search stopped','No result displayed. Check Terminal for the reason.'],
   not_shown:['No result displayed','The visit ended before the iPad confirmed a result.'],
@@ -108,7 +109,8 @@ async function update(){
       el('timings').textContent=times.join(' · ');
       el('resolution').textContent=s.size?s.size+'  /  '+fps+' fps':'Waiting for video';
       const paint=s.painted!=null?' · Name displayed in '+(s.painted/1000).toFixed(2)+' s':'';
-      el('counts').textContent=s.count+' frames received · '+s.skipped+' skipped to keep video current'+paint;
+      const workers=s.workers?' · '+s.activeWorkers+' of '+s.workers+' research workers active':'';
+      el('counts').textContent=s.count+' frames received · '+s.skipped+' skipped to keep video current'+workers+paint;
       last=s.count;when=now;
     }
   }catch{
