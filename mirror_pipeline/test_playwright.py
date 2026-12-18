@@ -398,6 +398,12 @@ class PlaywrightTests(unittest.TestCase):
         self.assertEqual(self.search()['status'], 'no_match')
         self.assertFalse(self.report.exists())
 
+    def test_full_no_results_notice_stops_without_requesting_pdf(self):
+        self.page.set_content(fixture(self.pdf).replace(
+            'Best matches', "We Haven't Found Any Results With Your Face."))
+        self.assertEqual(self.search(timeout=2)['status'], 'no_match')
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=0, pdf=0))
+
     def test_public_site_error_stops_without_waiting_for_results_or_retrying(self):
         error = 'An unexpected error occurred. Please try again in a moment.'
         self.page.set_content(fixture(self.pdf).replace('Best matches', error))

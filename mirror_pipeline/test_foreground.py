@@ -17,6 +17,12 @@ OTHER = dict(x=.01, y=.18, w=.27, h=.27, frontal=True)
 
 
 class ForegroundTests(unittest.TestCase):
+    def test_live_waits_for_detail_during_webrtc_warmup(self):
+        from mirror_foreground import Face, primary
+        face = Face(.33,.22,.28,.16)
+        self.assertEqual(primary([face],(640,360,3),live=True),(None,'low_resolution'))
+        self.assertEqual(primary([face],(1280,720,3),live=True),(face,'steady'))
+
     def stream(self, boxes, bodies=()):
         stop = threading.Event()
         frame = np.random.default_rng(1).integers(80, 170, (500, 500, 3), dtype=np.uint8)

@@ -13,6 +13,13 @@ from reveal_research import Visit
 
 
 class SessionBrowserTests(unittest.TestCase):
+    def test_no_results_notice_is_terminal_without_matching_alert_advertising(self):
+        for notice in ("We Haven't Found Any Results With Your Face.",
+                       "We Haven’t Found Any Results With Your Face.", 'No matches found.'):
+            self.assertRegex(notice, driver.NO_RESULTS)
+        self.assertNotRegex('Stay Updated On New Results', driver.NO_RESULTS)
+        self.assertNotRegex('Best Match', driver.NO_RESULTS)
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

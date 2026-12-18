@@ -25,6 +25,9 @@ COOKIE_BANNER = '#CybotCookiebotDialog:visible'
 LOGIN = re.compile(r'^log in$', re.I)
 READ_LINK = Path(__file__).with_name('read_report_link.js').read_text(encoding='utf-8')
 DEVTOOLS_PORT = Path.home() / 'Library/Application Support/Google/Chrome/DevToolsActivePort'
+NO_RESULTS = re.compile(
+    r"^(?:no (?:best )?(?:results?|match(?:es)?)(?: found)?|"
+    r"we haven['’]t found any results with your face)[.!]?$", re.I)
 
 
 def connect_regular_chrome(engine):
@@ -268,8 +271,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
     create = control(page, r'^create report$', active=True)
     download = control(page, r'^(?:pdf|download(?: (?:the )?(?:pdf|report|pdf report|report pdf))?)$',
                        active=True)
-    empty = page.get_by_text(re.compile(
-        r'^no (?:best )?(?:results?|match(?:es)?)(?: found)?[.!]?$', re.I)).filter(visible=True)
+    empty = page.get_by_text(NO_RESULTS).filter(visible=True)
     best = page.get_by_text(re.compile(
         r'^best(?: match(?:es)?| results)?(?:\s*\(\d+\))?$', re.I)).filter(visible=True)
     blockers = login.or_(verification).or_(error).or_(unchecked)

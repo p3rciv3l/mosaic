@@ -28,7 +28,7 @@ class Face(Person):
                    zip(self.center, other.center, (self.w,self.h), (other.w,other.h)))
 
 
-def primary(faces, shape):
+def primary(faces, shape, *, live=False):
     h,w = shape[:2]
     candidates = sorted((p for p in faces if .14 <= p.center[0] <= .86
                          and .10 <= p.center[1] <= .90
@@ -38,7 +38,10 @@ def primary(faces, shape):
         return None, 'position'
     if len(candidates)>1 and candidates[0].prominence < 1.22*candidates[1].prominence:
         return None, 'multiple'
-    return (candidates[0], 'steady') if candidates[0].frontal else (None, 'face_camera')
+    winner = candidates[0]
+    if live and min(winner.w*w,winner.h*h) < 120:
+        return None, 'low_resolution'
+    return (winner, 'steady') if winner.frontal else (None, 'face_camera')
 
 
 def isolated_crop(frame, target, faces):
@@ -157,7 +160,7 @@ def _track(args, stop, update, tracker, bodies):
                 monitor(None, now-missing if missing is not None else 0, len(faces))
             last = now
             continue
-        target,phase = primary(faces,frame.shape)
+        target,phase = primary(faces,frame.shape,live=getattr(args,'live',False))
         if monitor:
             monitor(None, 0, len(faces))
         if target is None:
