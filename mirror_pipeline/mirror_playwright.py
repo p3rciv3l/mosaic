@@ -28,6 +28,8 @@ READ_LINK = Path(__file__).with_name('read_report_link.js').read_text(encoding='
 DEVTOOLS_PORT = Path.home() / 'Library/Application Support/Google/Chrome/DevToolsActivePort'
 PICKER_TIMEOUT = 6
 SEARCH_START_TIMEOUT = 15
+REPORT_SETTLE_SECONDS = 1
+GENERATE_REPORT = r'^generate report$'
 NO_RESULTS = re.compile(
     r"^(?:no (?:best )?(?:results?|match(?:es)?)(?: found)?|"
     r"we haven['’]t found any results with your face)[.!]?$", re.I)
@@ -114,6 +116,30 @@ def unique(locator, label):
     if count > 1:
         raise JobError(f'Ambiguous {label} controls. No retry.')
     return count == 1
+
+
+def results_report(page, best, generate):
+    """Narrow duplicates to the innermost block containing the heading and report action."""
+    # For one heading these ancestors form a single chain, outermost first.
+    # Pick a container by proximity, never a button by position.
+    blocks = best.locator('xpath=ancestor::*[self::section or self::article or self::main '
+                          'or @role="region" or @role="tabpanel" or @role="main" '
+                          'or (self::div and ancestor::*[self::main or @role="main"])]').filter(has=generate)
+    candidates = control(blocks.last, GENERATE_REPORT, active=True)
+    return candidates.and_(page.locator(
+        ':not(nav *, header *, footer *, aside *, [role=navigation] *, [role=toolbar] *)'))
+
+
+def report_layout(generate):
+    """Log only fixed categories, never page text, attributes or links."""
+    return ', '.join(generate.evaluate_all("""nodes => nodes.map(el => {
+        const area = el.closest('nav, header, footer, aside, [role=navigation], [role=toolbar]')
+            ? 'toolbar' : el.closest('section, article, [role=region], [role=tabpanel]')
+            ? 'panel' : el.closest('main, [role=main]') ? 'main' : 'other';
+        const box = el.getBoundingClientRect();
+        const onScreen = box.right > 0 && box.left < innerWidth && box.bottom > 0 && box.top < innerHeight;
+        return [area, el.matches('a') ? 'link' : 'button', onScreen ? 'onscreen' : 'offscreen'].join(' ');
+    })"""))
 
 
 def homepage_start(page):
@@ -285,7 +311,7 @@ def empty_report_since(page, since, now):
     if not unavailable.count() or not requires_best.count():
         return None
     if (not control(page, r'^(?:premium search\s+)?0 best matches loaded$').count()
-            or not control(page, r'^generate report$').count()
+            or not control(page, GENERATE_REPORT).count()
             or page.locator('[aria-busy=true]:visible, [role=progressbar]:visible').count()):
         return None
     return now if since is None else since
@@ -333,7 +359,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
         raise JobError('No unique upload input or frame changed.')
     if report.exists() or report.is_symlink():
         raise JobError('Report destination already exists.')
-    if control(page, r'^generate report$').count():
+    if control(page, GENERATE_REPORT).count():
         raise JobError('Unexpected prior search results.')
 
     modal = page.get_by_role('dialog').filter(visible=True)
@@ -341,7 +367,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
         modal.get_by_role('checkbox', checked=False))
     start = control(page, r'^start search$', active=True)
     needs_picker = homepage_start(page) or page.url.rstrip('/') == HOME or upload_box(page).count()
-    generate = control(page, r'^generate report$', active=True)
+    generate = control(page, GENERATE_REPORT, active=True)
     create = control(page, r'^create report$', active=True)
     download = control(page, r'^(?:pdf|download(?: (?:the )?(?:pdf|report|pdf report|report pdf))?)$',
                        active=True)
@@ -408,7 +434,8 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
         mark('fileSelected')
         deadline = time.monotonic() + timeout
         start_deadline = min(deadline, time.monotonic() + SEARCH_START_TIMEOUT)
-        empty_since = None
+        empty_since = ambiguous_since = None
+        require_results_scope = False
         waiting = 'Start Search'
         while time.monotonic() < (deadline if started else start_deadline):
             guard()
@@ -452,10 +479,16 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 return result('no_match')
             elif not generated:
                 waiting, target = 'visible results', best
-                if best.count():
+                headings = best.count()
+                if headings:
                     mark('resultsVisible')
                     waiting, target = 'Generate Report', generate
-                    if not generate.count():
+                    count = generate.count()
+                    # Once copies appear, a toolbar left alone during a re-render
+                    # must never qualify as the single global control.
+                    require_results_scope |= count > 1
+                    if not count:
+                        ambiguous_since = None
                         now = time.monotonic()
                         empty_since = empty_report_since(page, empty_since, now)
                         if empty_since is not None and now - empty_since >= 5 and not generate.count():
@@ -464,7 +497,27 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                             return result('no_match')
                     else:
                         empty_since = None
-                    if unique(generate, waiting):
+                    if count and require_results_scope:
+                        target = results_report(page, best, generate) if headings == 1 else None
+                        scoped = target.count() if target is not None else 0
+                        now = time.monotonic()
+                        if ambiguous_since is None or scoped == 1:
+                            decision = 'using results control' if scoped == 1 else 'waiting for one results control'
+                            log('PIMEYES', f'Generate Report · {count} enabled · {headings} headings · '
+                                f'{scoped} in results · {decision}')
+                            if ambiguous_since is None:
+                                log('PIMEYES', f'Report controls · {report_layout(generate)}')
+                        if scoped != 1:
+                            if ambiguous_since is None:
+                                ambiguous_since = now
+                            if now - ambiguous_since >= REPORT_SETTLE_SECONDS:
+                                raise JobError('Ambiguous Generate Report controls. No retry.')
+                            # Poll without waking immediately on the duplicate controls.
+                            # Each pass rechecks cancellation, terms, access and no results.
+                            wait_for_change(page, None, blockers, deadline)
+                            continue
+                        ambiguous_since = None
+                    if count and unique(target, waiting):
                         if download.count() or create.count():
                             raise JobError('Unexpected prior PDF control. No retry.')
                         guard()
@@ -472,11 +525,11 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                             raise JobError('Unexpected download before report request.')
                         generated = True
                         requested = time.monotonic()
-                        generate.click(timeout=3000)
+                        target.click(timeout=3000)
                         mark('reportRequested', requested)
                         continue
                 else:
-                    empty_since = None
+                    empty_since = ambiguous_since = None
             elif not clicked:
                 waiting, target = 'PDF download', download
                 if not form_submitted:
@@ -529,6 +582,8 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 wait_for_change(page, target, blockers, deadline if started else start_deadline)
         if not started:
             mark('startTimedOut')
+        if ambiguous_since is not None:
+            raise JobError('Ambiguous Generate Report controls. No retry.')
         raise JobError(f'Timed out waiting for {waiting}. No retry.')
     finally:
         page.remove_listener('download', received)

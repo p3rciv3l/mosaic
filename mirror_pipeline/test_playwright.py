@@ -318,6 +318,68 @@ class PlaywrightTests(unittest.TestCase):
         self.assertEqual(self.search(timeout=1)['status'], 'downloaded')
         self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=1, pdf=1))
 
+    def test_generate_report_uses_the_results_section_instead_of_a_toolbar(self):
+        for where, extra in [
+                ('<section hidden>', '<nav hidden><button>Generate Report</button></nav><section hidden>'),
+                ('</section>', '<div role="toolbar"><a href="#">Generate Report</a></div></section>')]:
+            with self.subTest(where=where):
+                html = fixture(self.pdf).replace(where, extra)
+                if '<nav' in extra:
+                    html = html.replace("show('section')", "show('nav'); show('section')")
+                self.page.set_content(html)
+                self.assertEqual(self.search()['status'], 'downloaded')
+                self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=1, pdf=1))
+                self.assertEqual(self.report.read_bytes(), self.pdf)
+                self.report.unlink()
+
+    def test_generate_report_uses_the_nearest_results_block(self):
+        self.page.set_content(fixture(self.pdf).replace('<h2>', '<div><h2>').replace(
+            '</section>', '</div><div><button>Generate Report</button></div></section>'))
+        self.assertEqual(self.search()['status'], 'downloaded')
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=1, pdf=1))
+
+    def test_generate_report_waits_for_transient_duplicate_without_resubmitting(self):
+        html = fixture(self.pdf).replace('</h2>',
+            '</h2><button id="old" onclick="counts.wrong=true">Generate Report</button>').replace(
+            "show('section')", "show('section'); setTimeout(()=>document.querySelector('#old').remove(),250)")
+        self.page.set_content(html)
+        self.assertEqual(self.search()['status'], 'downloaded')
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=1, pdf=1))
+        self.assertEqual(self.report.read_bytes(), self.pdf)
+
+    def test_duplicate_report_wait_honors_cancellation(self):
+        self.page.set_content(fixture(self.pdf).replace(
+            '</section>', '<button>Generate Report</button></section>'))
+        self.page.expose_function('cancelVisit', self.run_visit.cancel.set)
+        self.page.evaluate('''() => {
+            document.querySelector('dialog button').addEventListener('click', () => {
+                setTimeout(cancelVisit, 150);
+            });
+        }''')
+        with self.assertRaisesRegex(JobError, 'interrupted'):
+            self.search()
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=0, pdf=0))
+        self.assertFalse(self.report.exists())
+
+    def test_duplicate_report_never_falls_back_to_a_lone_toolbar(self):
+        html = fixture(self.pdf).replace('<h2>',
+            '<nav><button onclick="counts.wrong=true">Generate Report</button></nav><h2>').replace(
+            '</section>', '<button>Generate Report</button></section>').replace(
+            "show('section')", "show('section'); setTimeout(() => "
+            "document.querySelectorAll('section > button').forEach(b => b.remove()), 200)")
+        self.page.set_content(html)
+        with self.assertRaisesRegex(JobError, 'Ambiguous Generate Report'):
+            self.search(timeout=1.5)
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=0, pdf=0))
+
+    def test_competing_results_sections_are_never_chosen_by_position(self):
+        self.page.set_content(fixture(self.pdf).replace('</section>',
+            '<article><h2>Best matches</h2><button>Generate Report</button></article></section>'))
+        with self.assertRaisesRegex(JobError, 'Ambiguous Generate Report'):
+            self.search()
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=0, pdf=0))
+        self.assertFalse(self.report.exists())
+
     def test_two_active_controls_stop_before_the_ambiguous_step(self):
         for label, closing, submits, reports in [
                 ('Start Search', '</dialog>', 0, 0),
