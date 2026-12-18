@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 from functools import partial
 import io
 from pathlib import Path
+import re
 import shlex
 import tempfile
 import threading
@@ -216,10 +217,10 @@ class PlaywrightTests(unittest.TestCase):
         self.page.set_content(self.page.content().replace('Download PDF', 'PDF'))
         self.assertEqual(self.search()['status'], 'downloaded')
 
-    def new_tab_report(self, *, body=None, href='/current', status=200, headers=None, cancel=False):
+    def new_tab_report(self, *, body=None, href='/current', status=200, headers=None, cancel=False, html=None):
         """Serve a report link like the signed-in UI, with no download attribute."""
         origin = 'https://reports.invalid'
-        html = fixture(self.pdf)
+        html = html or fixture(self.pdf)
         html = html[:html.index('<a hidden')] + (
             f'<a hidden target="_blank" rel="nofollow noopener noreferrer" href="{href}">PDF</a>'
         ) + html[html.index('</section>'):]
@@ -237,8 +238,9 @@ class PlaywrightTests(unittest.TestCase):
             route.fulfill(status=status, headers=headers, content_type='application/pdf',
                           body=self.pdf if body is None else body)
 
-        self.browser.route('**/*', serve)
-        self.addCleanup(self.browser.unroute, '**/*', serve)
+        web_requests = re.compile(r'^https?://')
+        self.page.route(web_requests, serve)
+        self.addCleanup(self.page.unroute, web_requests, serve)
         self.page.goto(origin + '/')
         return requests
 
@@ -397,7 +399,8 @@ class PlaywrightTests(unittest.TestCase):
         for notice in ('Blurry or Low-Quality Photo Detected',
                        'The photo is too blurry or low‑quality for standard search.'):
             with self.subTest(notice=notice):
-                html = fixture(self.pdf).replace('<main>', '<main><button>Start Search</button>')
+                html = fixture(self.pdf).replace('<main>', '''<main><button>Start Search</button>
+                    <input type=text aria-label="Upload file" onclick="document.querySelector('input[multiple]').click()">''')
                 html = html.replace('<button onclick="counts.submit', '<button disabled onclick="counts.submit')
                 html = html.replace('</dialog>', f'<p>{notice}</p>'
                                     '<button onclick="counts.submit++">Deep Search</button></dialog>')
@@ -405,6 +408,61 @@ class PlaywrightTests(unittest.TestCase):
                 self.assertEqual(self.search(timeout=2)['status'], 'poor_quality')
                 self.assertNotIn('searchStarted', self.run_visit.timings)
                 self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=0, report=0, pdf=0))
+
+    def test_wait_for_upload_picker_on_a_freshly_loaded_homepage(self):
+        html = fixture(self.pdf).replace('<main>', '''<main>
+            <input type=text aria-label="Upload file" readonly>
+            <button onclick="counts.picker++">Start Search</button>''')
+        requests = self.new_tab_report(html=html + '''<script>
+            counts.picker = 0;
+            const field = document.querySelector('input[multiple]');
+            const change = field.onchange;
+            field.onchange = null;
+            setTimeout(() => {
+              field.onchange = change;
+              document.querySelector('input[type=text]').onclick = () => field.click();
+            }, 350);
+            </script>''')
+        self.assertEqual(self.search(timeout=2, expected_url='https://reports.invalid/')['status'], 'downloaded')
+        self.assertEqual(requests, ['https://reports.invalid/current'])
+        self.assertEqual(self.report.read_bytes(), self.pdf)
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=1, report=1, pdf=0, picker=0))
+
+    def test_inactive_picker_stops_before_selecting_any_photo(self):
+        self.page.set_content(fixture(self.pdf).replace('<main>', '''<main>
+            <input type=text aria-label="Upload file" readonly>
+            <button onclick="counts.submit++">Start Search</button>'''))
+        with patch('mirror_playwright.PICKER_TIMEOUT', .3), self.assertRaisesRegex(JobError, 'picker did not open'):
+            self.search()
+        self.assertIn('pickerTimedOut', self.run_visit.timings)
+        self.assertNotIn('fileSelected', self.run_visit.timings)
+        self.assertEqual(self.page.evaluate('counts'), dict(file=0, submit=0, report=0, pdf=0))
+
+    def test_late_homepage_start_button_is_never_a_submission(self):
+        html = fixture(self.pdf).replace('<main>', '''<main>
+            <input type=text aria-label="Upload file" onclick="show('#invitation'); document.querySelector('input[multiple]').click()">
+            <button hidden id=invitation onclick="counts.submit++">Start Search</button>''')
+        self.page.set_content(html.replace("document.querySelector('dialog').showModal();", ''))
+        with self.assertRaisesRegex(JobError, 'waiting for Start Search'):
+            self.search(timeout=.45)
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=0, report=0, pdf=0))
+
+    def test_picker_wait_rechecks_frame_before_setting_the_file(self):
+        self.page.set_content(fixture(self.pdf).replace('<main>', '''<main>
+            <input type=text aria-label="Upload file" onclick="document.querySelector('input[multiple]').click()">'''))
+        with patch('mirror_playwright.sha256_image', side_effect=[self.run_visit.hashes[0], 'changed']):
+            with self.assertRaisesRegex(JobError, 'frame changed'):
+                self.search()
+        self.assertEqual(self.page.evaluate('counts.file'), 0)
+
+    def test_start_deadline_is_separate_from_report_deadline(self):
+        self.page.set_content(fixture(self.pdf).replace("document.querySelector('dialog').showModal();", ''))
+        with (patch('mirror_playwright.SEARCH_START_TIMEOUT', .25),
+              self.assertRaisesRegex(JobError, 'Timed out waiting for Start Search')):
+            self.search(timeout=3)
+        timings = self.run_visit.timings
+        self.assertLess(timings['startTimedOut'] - timings['fileSelected'], 1)
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=0, report=0, pdf=0))
 
     def test_no_match_before_report(self):
         self.page.set_content(fixture(self.pdf).replace('Best matches', 'No matches found.'))

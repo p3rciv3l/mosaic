@@ -40,6 +40,29 @@ class WirelessTests(unittest.TestCase):
 
 
 class PeerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_timeout_and_stage_times_stay_visible_until_next_arrival(self):
+        with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
+            receiver = WirelessVisit()
+        self.addAsyncCleanup(receiver.close)
+        run = Visit()
+        run.status('browser')
+        run.timings.update(pickerRequested=.65, unrelated=1)
+        receiver.display_view(run)
+        self.assertEqual(receiver.status, 'opening_picker')
+        run.timings.update(fileSelected=1.16)
+        receiver.display_view(run)
+        self.assertEqual(receiver.status, 'uploaded')
+        run.timings.update(startTimedOut=16.17)
+        run.status('blocked')
+        view = receiver.display_view(run)
+        self.assertNotIn('timings', view)
+        receiver.app.camera_phase = 'wait_clear'
+        receiver.display_view(None)
+        self.assertEqual(receiver.status, 'start_timeout')
+        self.assertEqual(receiver.timings, dict(pickerRequested=.65, fileSelected=1.16, startTimedOut=16.17))
+        receiver.display_view(Visit())
+        self.assertEqual(receiver.timings, {})
+
     async def test_retry_only_once_for_current_rejected_unsubmitted_photo(self):
         with (patch('mirror_reveal.FACE_MODEL', Path(__file__)),
               patch('mirror_playwright.SessionBrowser'), tempfile.TemporaryDirectory() as folder):
@@ -52,13 +75,24 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             for phase in ('browser', 'no_match', 'blocked'):
                 run.status(phase)
                 self.assertFalse(receiver.retry_photo(run.id))
-            run.status('poor_quality')
+            run.scratch = tempfile.TemporaryDirectory(dir=folder)
+            photo = Path(run.scratch.name) / 'frame.jpg'
+            photo.write_bytes(b'synthetic')
+            run.photos = [photo]
+            run.hashes = ['synthetic']
+            app.session.search.return_value = {'status': 'poor_quality'}
+            app.chrome(run)
+            self.assertEqual(run.phase, 'poor_quality')
+            self.assertFalse(photo.exists())
+            self.assertEqual((run.photos, run.hashes), ([], []))
             self.assertFalse(receiver.retry_photo('stale'))
             run.timings['searchStarted'] = 0
             self.assertFalse(receiver.retry_photo(run.id))
             del run.timings['searchStarted']
             self.assertTrue(receiver.retry_photo(run.id))
             self.assertTrue(app.args.retry.is_set())
+            receiver.display_view(run)
+            self.assertEqual(receiver.status, 'recapturing')
             self.assertFalse(receiver.retry_photo(run.id))
 
     async def test_only_requested_still_chunks_join_in_channel_order(self):

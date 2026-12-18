@@ -30,7 +30,11 @@ button:disabled{opacity:.55}
 <p>Or enter this code at <a id="site" target="_blank" rel="noreferrer">the iPad site</a></p><code></code></div>
 <img alt="Mosaic iPad pairing code">
 </section>
-<section id="live" hidden><h1 id="phase"></h1><div><small id="resolution"></small><p id="help"></p><button id="retry" hidden>Retry with a fresh photo</button><p id="counts"></p></div></section>
+<section id="live" hidden><h1 id="phase"></h1><div>
+  <small id="resolution"></small><p id="help"></p>
+  <button id="retry" hidden>Retry with a fresh photo</button>
+  <p id="timings" hidden></p><p id="counts"></p>
+</div></section>
 <footer id="footer">Fictional results only. Keep Terminal open. Press Control-C there to stop.</footer>
 </main>
 <script>
@@ -41,8 +45,12 @@ const instructions={
   intake:['Selected','Preparing a single photo.'],
   capturing:['Checking detail','Checking the camera-resolution crop on this Mac.'],
   poor_quality:['Photo too blurry','PimEyes rejected the photo before search. Improve the light or move closer, then retry with a fresh photo.'],
+  recapturing:['New photo','Waiting for a clear view of the same foreground face. Look toward the iPad.'],
   browser:['Opening search','Preparing the signed-in Chrome tab.'],
-  uploaded:['Photo selected','Waiting for the search to start.'],
+  opening_picker:['Opening picker','Waiting for Chrome to open the photo picker. No photo sent yet.'],
+  picker_timeout:['Picker unavailable','Chrome did not open the picker. No photo was selected.'],
+  uploaded:['Photo selected','Waiting for PimEyes to enable Start Search.'],
+  start_timeout:['Search didn’t start','PimEyes did not show an active Start Search button. No search was submitted.'],
   searching:['Searching','Waiting for results from PimEyes.'],
   report_pending:['Getting report','Waiting for the PDF.'],
   sending:['Sending to iPad','Waiting for the iPad to display the name.'],
@@ -68,15 +76,24 @@ const reasons={multiple:'More than one person detected.',jump:'Position changed 
                stall:'Video briefly stalled.',left:'Visit ended on the iPad.'};
 let stamp='',last=0,when=0;
 const retry=el('retry');
+const footer=el('footer'), footerText=footer.textContent;
+let sending=false;
 retry.onclick=async()=>{
-  retry.disabled=true;
+  sending=retry.disabled=true;
   try{
-    await fetch('/retry',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:retry.dataset.id})});
-  }finally{retry.hidden=true}
+    const response=await fetch('/retry',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:retry.dataset.id})});
+    if(!response.ok)throw Error();
+    retry.hidden=true;
+  }catch{
+    el('help').textContent='Could not confirm the retry. Checking this visit again.';
+  }finally{sending=false}
 };
 async function update(){
   try{
-    const s=await (await fetch('/status',{cache:'no-store'})).json();
+    const response=await fetch('/status',{cache:'no-store'});
+    if(!response.ok)throw Error();
+    const s=await response.json();
+    footer.textContent=footerText;
     el('pair').hidden=!s.code;
     el('live').hidden=!!s.code;
     if(s.code && s.stamp!==stamp){
@@ -87,9 +104,9 @@ async function update(){
       last=when=0;
     }else if(!s.code){
       retry.hidden=!s.retry;
-      if(s.retry&&s.retry!==retry.dataset.id){
+      if(s.retry){
         retry.dataset.id=s.retry;
-        retry.disabled=false;
+        retry.disabled=sending;
       }
       const now=performance.now();
       const fps=when?Math.round(1000*(s.count-last)/(now-when)):0;
@@ -97,17 +114,25 @@ async function update(){
       el('phase').textContent=title;
       const why=s.status==='wait_clear'?reasons[s.reason]:'';
       const progress=s.empty>0?' Participant out of view for '+s.empty.toFixed(1)+' s.':'';
-      el('help').textContent=(why?why+' ':'')+hint+progress;
+      const t=s.timings||{};
+      const wait=t.startTimedOut!=null?t.startTimedOut-t.fileSelected:t.pickerTimedOut-t.pickerRequested;
+      const delay=Number.isFinite(wait)?' Waited '+wait.toFixed(1)+' s.':'';
+      el('help').textContent=(why?why+' ':'')+hint+delay+progress;
+      const stages=[['selected','Frame'],['fileSelected','Photo'],['searchStarted','Search started'],
+                    ['resultsVisible','Results'],['pdfVerified','PDF']];
+      const times=stages.filter(([key])=>t[key]!=null).map(([key,label])=>label+' '+t[key].toFixed(2)+' s');
+      el('timings').hidden=!times.length;
+      el('timings').textContent=times.join(' · ');
       el('resolution').textContent=s.size?s.size+'  /  '+fps+' fps':'Waiting for video';
-      const paint=s.painted!=null?' · Last name displayed in '+s.painted+' ms':'';
-      el('counts').textContent=s.count+' frames received · '+s.skipped+' superseded before processing'+paint;
+      const paint=s.painted!=null?' · Name displayed in '+(s.painted/1000).toFixed(2)+' s':'';
+      el('counts').textContent=s.count+' frames received · '+s.skipped+' skipped to keep video current'+paint;
       last=s.count;when=now;
     }
-    setTimeout(update,1000);
   }catch{
     el('live').hidden=el('pair').hidden=true;
-    el('footer').textContent='Receiver stopped. Open Start Wireless.command and reload this page.';
-  }
+    footer.textContent='Waiting for the Mac receiver to reconnect…';
+    last=when=0;
+  }finally{setTimeout(update,1000)}
 }
 update();
 </script>

@@ -48,7 +48,8 @@ The software cannot check consent or distinguish namesakes.
    remote debugging enabled on port 9222. Sign in to the Codex CLI.
 2. Open **Start Wireless Live.command**. Allow Chrome's connection prompt if
    shown. Keep the dedicated search tab untouched. Scan the new QR from the
-   **Live visits** window. The Mac shows connection and visit status.
+   **Live visits** window. The Mac shows elapsed seconds from the first steady
+   frame through photo selection, search start, results and report verification.
 3. In Safari tap **Start camera**, **Connect**, then **Start live · full screen**.
    This arms the whole session. Keep the setup operator out of view. There is no
    per-person button. Every fresh steady foreground arrival can start a real
@@ -64,10 +65,16 @@ The software cannot check consent or distinguish namesakes.
    seconds. Tracking uses geometry and can confuse people who trade places or
    overlap. A blocked request is never replayed within the same visit.
 5. If the Mac shows **Photo too blurry**, improve the light or move closer.
-   Click **Retry with a fresh photo** on the Mac and stay in view. This option
+   Click **Retry with a fresh photo** on the Mac and stay in view. Mosaic
+   waits for the tracked face to steady again. This option
    requires an explicit quality rejection before a standard search started.
    Submitted searches, no matches and uncertain outcomes cannot be retried.
-6. Close the iPad tab or press Control-C in Terminal to end the session. Restart
+   If the picker fails to open within 6 seconds, no photo is selected.
+   If **Start Search** stays unavailable for 15 seconds after photo selection,
+   the Mac shows **Search didn’t start** and stops that attempt.
+6. Leaving full screen keeps the mirror and searches active. Tap **Resume full
+   screen** or **Disconnect**. You can also close the iPad tab or press
+   Control-C in Terminal to end the session. Restart
    the launcher for a new live pairing. Keep Chrome debugging enabled.
 
 ## Set up the Mac

@@ -24,10 +24,12 @@ from qrcode.image.svg import SvgPathImage
 from mirror_reveal import Installation, background, settings, warm_reader
 from reveal_codex import JobError
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=5'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=6'
 PORT = 8879
 STATIC = Path(__file__).resolve().with_name('static')
 PAIR_TTL = 15 * 60
+OPERATOR_TIMINGS = ('selected', 'pickerRequested', 'pickerTimedOut', 'fileSelected',
+                    'startTimedOut', 'searchStarted', 'resultsVisible', 'reportRequested', 'pdfVerified')
 
 
 def wifi_address():
@@ -112,6 +114,7 @@ class WirelessVisit:
         args.foreground = True
         args.monitor = self.monitor
         self.progress = {}
+        self.timings = {}
         self.left = False
         self.painted = None
         self.last_visit = None
@@ -272,6 +275,12 @@ class WirelessVisit:
             self.last_visit = run.id
             self.last_outcome = ''
             self.painted = None
+        if run:
+            # Only elapsed seconds go to the operator. Keep terminal timings
+            # through wait_clear even after the photo and visit are removed.
+            self.timings = {k: run.timings[k] for k in OPERATOR_TIMINGS if k in run.timings}
+        elif app.camera_phase != 'wait_clear':
+            self.timings = {}
         view = run.screen() if run else app.idle()
         if run and self.progress.get('reason') == 'handoff':
             view = dict(phase='handoff', visit=run.id)
@@ -283,11 +292,19 @@ class WirelessVisit:
             else:
                 status = 'revealed' if app.args.live else 'Fictional reveal'
                 self.last_outcome = status
+        elif status == 'poor_quality' and self.retry.is_set():
+            status = 'recapturing'
         elif status in ('blocked', 'no_match'):
+            if status == 'blocked':
+                if 'pickerTimedOut' in self.timings:
+                    status = 'picker_timeout'
+                elif 'startTimedOut' in self.timings:
+                    status = 'start_timeout'
             self.last_outcome = status
         elif not run and self.last_visit and not self.last_outcome:
             self.last_outcome = 'not_shown'
-        if status == 'wait_clear' and self.last_outcome in ('blocked', 'no_match', 'not_shown'):
+        if status == 'wait_clear' and self.last_outcome in (
+                'blocked', 'no_match', 'not_shown', 'picker_timeout', 'start_timeout'):
             status = self.last_outcome
         if status == 'browser' and run:
             if 'reportRequested' in run.timings:
@@ -296,6 +313,8 @@ class WirelessVisit:
                 status = 'searching'
             elif 'fileSelected' in run.timings:
                 status = 'uploaded'
+            elif 'pickerRequested' in run.timings:
+                status = 'opening_picker'
         self.status = status
         return view
 
@@ -458,6 +477,7 @@ class Station:
                 progress['retry'] = self.visit.last_visit
             return web.json_response(dict(status=self.visit.status, size=frames.size,
                                           visits=self.visit.submissions, outcome=self.visit.last_outcome,
+                                          timings=self.visit.timings,
                                           painted=self.visit.painted, count=frames.received,
                                           skipped=frames.overwritten, **progress))
         return web.json_response(dict(code=self.code, stamp=self.stamp, site=self.site))

@@ -36,7 +36,10 @@ iframe{position:fixed;inset:0;width:100%;height:100dvh;border:0;background:black
 #lens video{width:100%;height:100%;object-fit:contain}
 #lens.dim video{opacity:.36}
 body.preview iframe{mix-blend-mode:screen}
-#toggle{position:fixed;right:max(18px,env(safe-area-inset-right));bottom:max(22px,env(safe-area-inset-bottom));width:auto;min-height:44px;font:600 16px Helvetica,Arial,sans-serif;letter-spacing:-.03em;padding:0 17px;color:white;background:#161616cc;border:1px solid #ffffff55;border-radius:30px;z-index:5}
+#toggle,#window-controls{position:fixed;right:max(18px,env(safe-area-inset-right));z-index:5}
+#toggle{bottom:max(22px,env(safe-area-inset-bottom))}
+#window-controls{top:max(18px,env(safe-area-inset-top));display:flex;gap:8px}
+#toggle,#window-controls button{width:auto;min-height:44px;font:600 16px Helvetica,Arial,sans-serif;letter-spacing:-.03em;padding:0 17px;color:white;background:#161616cc;border:1px solid #ffffff55;border-radius:30px}
 html:fullscreen,html:fullscreen body{background:black}
 html:-webkit-full-screen,html:-webkit-full-screen body{background:black}
 html:fullscreen iframe{height:100%;width:100%}

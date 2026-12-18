@@ -515,6 +515,13 @@ class Installation:
                             return
                         elif (status == 'poor_quality' and getattr(self.args, 'foreground', False)
                               and 'searchStarted' not in run.timings):
+                            # Waiting for a manual retry needs only the visit ID.
+                            # Release the rejected camera image immediately.
+                            if run.scratch:
+                                run.scratch.cleanup()
+                                run.scratch = None
+                            run.photos.clear()
+                            run.hashes.clear()
                             run.status('poor_quality')
                             return
                         elif driver:

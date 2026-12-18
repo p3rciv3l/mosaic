@@ -6,47 +6,29 @@ import time
 
 from playwright.sync_api import Error, sync_playwright
 
-from mirror_playwright import COOKIE_BANNER, FILE_INPUT, HOME, access_prompts, decline_cookies, open_chrome, trusted
+from mirror_playwright import (FILE_INPUT, HOME, access_prompts, decline_cookies, open_chrome,
+                               ready_chooser, trusted, upload_box)
 from reveal_codex import JobError
 
 
 def open_chooser(page, validate=trusted):
     # A Log in link is expected for this signed-out, chooser-only check.
     _, verification, error = access_prompts(page)
-    field = page.locator(FILE_INPUT)
-    browse = page.locator('main').get_by_role('textbox', name='Upload file', exact=True).filter(visible=True)
-    banner = page.locator(COOKIE_BANNER)
-
-    def decline():
+    def check_page():
+        validate(page)
+        if verification.count() or error.count() or page.get_by_role('dialog').count():
+            raise JobError('Verification, dialog or page error. Stopping.')
         if decline_cookies(page, validate):
             print('Declined optional cookies.', flush=True)
 
-    # Handle a late banner during the click without waiting for it to appear.
-    page.add_locator_handler(banner, decline, times=1)
-    try:
-        for target in (field, browse):
-            target.or_(verification).or_(error).first.wait_for(state='attached', timeout=4000)
-            validate(page)
-            if verification.count() or error.count():
-                raise JobError('Verification or page error. Stopping.')
-        ready = time.monotonic()
-        decline()
-        if (field.count() != 1 or not field.is_enabled() or browse.count() != 1
-                or page.get_by_role('dialog').count()):
-            raise JobError('Expected one upload control and file input with no dialog.')
-        validate(page)
-        click = time.monotonic()
-        with page.expect_file_chooser(timeout=2000) as event:
-            browse.click(timeout=1800)
-        reached = time.monotonic()
-        validate(page)
-        if not event.value.element.evaluate(
-                '(input, selector) => input.matches(selector) && input.files.length === 0', FILE_INPUT):
-            raise JobError('Unexpected or nonempty file chooser.')
-        decline()
-        return ready, click, reached
-    finally:
-        page.remove_locator_handler(banner)
+    for target in (page.locator(FILE_INPUT), upload_box(page)):
+        target.or_(verification).or_(error).first.wait_for(state='attached', timeout=4000)
+        check_page()
+    ready = time.monotonic()
+    check_page()
+    click = time.monotonic()
+    ready_chooser(page, check_page)
+    return ready, click, time.monotonic()
 
 
 def trial():

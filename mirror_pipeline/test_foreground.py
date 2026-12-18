@@ -36,26 +36,29 @@ class ForegroundTests(unittest.TestCase):
         self.assertEqual(primary([face],(640,360,3),live=True),(None,'low_resolution'))
         self.assertEqual(primary([face],(1280,720,3),live=True),(face,'steady'))
 
-    def stream(self, boxes, bodies=()):
+    def stream(self, boxes, bodies=(), *, retry_at=None):
         stop = threading.Event()
+        retry = threading.Event()
         frame = np.random.default_rng(1).integers(80, 170, (500, 500, 3), dtype=np.uint8)
         frame[85:160,410:485] = (0, 0, 255)
         frames = iter(enumerate(boxes))
         def read():
             i, faces = next(frames)
             tracker.return_value.rectangles.return_value = faces
+            detector.return_value.detect.return_value = bodies(i) if callable(bodies) else list(bodies)
+            if i == retry_at:
+                retry.set()
             if i == len(boxes)-1:
                 stop.set()
             return i/30, frame
         reader = SimpleNamespace(read=read, origin=0, close=lambda:None)
         args = SimpleNamespace(foreground=True, source=reader, detector=None, clear_after=10,
                                capture=Config(dwell=.24, interval=.03, shots=5, dropout=.2),
-                               fps=30, upload_count=1)
+                               fps=30, upload_count=1, retry=retry)
         log = []
         with (patch('mirror_live.FaceDetector') as tracker,
               patch('mirror_foreground.PersonDetector') as detector,
               patch('mirror_live.time.monotonic', return_value=0, create=True)):
-            detector.return_value.detect.return_value = list(bodies)
             follow(args, stop, lambda *event: log.append(event))
         return log
 
@@ -85,6 +88,30 @@ class ForegroundTests(unittest.TestCase):
         left, right = dict(MAIN,x=.12), dict(MAIN,x=.56)
         events = self.stream([[left]]*15 + [[right]]*5 + [[left]]*12 + [[right]]*60)
         self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')], ['selected'])
+
+    def test_retry_waits_for_a_new_dwell_by_the_tracked_face(self):
+        left, right = dict(MAIN,x=.12), dict(MAIN,x=.56)
+        events = self.stream([[left]]*16 + [[right]]*60 + [[left]]*30, retry_at=16)
+        self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')],
+                         ['selected', 'cleared', 'selected'])
+        retry_pick = [e for e in events if e[0] == 'selected'][1]
+        self.assertGreaterEqual(retry_pick[3], 76/30 - .001)
+        self.assertGreaterEqual(retry_pick[2], 240)
+
+    def test_retry_expires_after_departure_and_does_not_reselect_the_next_visit(self):
+        events = self.stream([[MAIN]]*16 + [[]]*320 + [[MAIN]]*60, retry_at=20)
+        self.assertNotIn('cleared', [e[0] for e in events[:300]])
+        self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')],
+                         ['selected', 'cleared', 'selected'])
+
+    def test_matched_face_reacquires_torso_after_a_step_then_head_turn(self):
+        from mirror_presence import Person
+        before, after = Person(.1,.12,.35,.85), Person(.44,.12,.35,.85)
+        left, middle = dict(MAIN,x=.12), dict(MAIN,x=.34)
+        events = self.stream([[left]]*16 + [[middle]]*18 + [[]]*360,
+                             lambda i: [before if i < 16 else after])
+        self.assertNotIn('cleared', [e[0] for e in events])
+        self.assertEqual(events[-1][0], 'present')
 
     def test_other_face_while_participant_turns_for_20_seconds(self):
         from mirror_presence import Person

@@ -35,7 +35,7 @@ a hard visit limit.
 
 ```sh
 uv run --locked --offline python -B -m unittest test_ipad test_foreground test_live_feed test_presence test_visual_absence test_reveal test_session_browser test_return_visits test_candidate_ranking test_continuous_research test_research_latency
-node --test test_reveal_ui.mjs test_choose_frame.mjs
+node --test test_ipad_ui.mjs test_reveal_ui.mjs test_choose_frame.mjs
 uv run --locked --offline python -B benchmark_research.py
 ```
 

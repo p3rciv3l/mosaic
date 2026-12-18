@@ -25,6 +25,8 @@ COOKIE_BANNER = '#CybotCookiebotDialog:visible'
 LOGIN = re.compile(r'^log in$', re.I)
 READ_LINK = Path(__file__).with_name('read_report_link.js').read_text(encoding='utf-8')
 DEVTOOLS_PORT = Path.home() / 'Library/Application Support/Google/Chrome/DevToolsActivePort'
+PICKER_TIMEOUT = 6
+SEARCH_START_TIMEOUT = 15
 NO_RESULTS = re.compile(
     r"^(?:no (?:best )?(?:results?|match(?:es)?)(?: found)?|"
     r"we haven['’]t found any results with your face)[.!]?$", re.I)
@@ -166,7 +168,7 @@ def check_access(login, verification, error):
     if error.count():
         raise JobError('Site reported an error. No retry.')
     if login.count():
-        raise JobError('Sign in to the separate Playwright Chrome profile first.')
+        raise JobError('Sign in to the connected Chrome window first.')
     if verification.count():
         raise JobError('Verification required. Visit stopped.')
 
@@ -238,6 +240,39 @@ def wait_for_change(page, target, blockers, deadline):
         pass
 
 
+def upload_box(page):
+    return page.locator('main').get_by_role('textbox', name='Upload file', exact=True).filter(visible=True)
+
+
+def ready_chooser(page, guard, mark=None):
+    """The fresh homepage can render the file input before its listeners work."""
+    browse, field = upload_box(page), page.locator(FILE_INPUT)
+    deadline = time.monotonic() + PICKER_TIMEOUT
+    if mark:
+        mark('pickerRequested')
+    while time.monotonic() < deadline:
+        guard()
+        if field.count() != 1 or field.input_value() or not field.is_enabled() or browse.count() > 1:
+            raise JobError('Expected a unique empty photo picker.')
+        try:
+            # Only the empty browse control may be tapped again. This loop
+            # never sets a file or clicks a search control.
+            with page.expect_file_chooser(timeout=400) as event:
+                browse.click(timeout=350)
+            chooser = event.value
+        except PlaywrightTimeout:
+            continue
+        guard()
+        if not chooser.element.evaluate("""(el, selector) =>
+                el === document.querySelector(selector) && el.files.length === 0
+                && !el.disabled && el.isConnected""", FILE_INPUT):
+            raise JobError('Unexpected file chooser. No photo selected.')
+        return chooser
+    if mark:
+        mark('pickerTimedOut')
+    raise JobError('The upload picker did not open. No photo selected.')
+
+
 def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
     """One attempt. A timeout or an uncertain result never replays the file or search."""
     def guard():
@@ -266,10 +301,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
     unchecked = page.locator('input[type=checkbox]:visible:not(:checked)').or_(
         modal.get_by_role('checkbox', checked=False))
     start = control(page, r'^start search$', active=True)
-    if homepage_start(page):
-        # Never click the original upload invitation while waiting for a new
-        # dialog. A separate active control must appear after file selection.
-        start = start.and_(page.locator(':not(main *)'))
+    needs_picker = homepage_start(page) or page.url.rstrip('/') == HOME or upload_box(page).count()
     generate = control(page, r'^generate report$', active=True)
     create = control(page, r'^create report$', active=True)
     download = control(page, r'^(?:pdf|download(?: (?:the )?(?:pdf|report|pdf report|report pdf))?)$',
@@ -296,13 +328,35 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
     page.on('download', received)
     try:
         guard()
+        chooser = None
+        if needs_picker:
+            def check_picker():
+                guard()
+                check_access(login, verification, error)
+                decline_cookies(page, validate)
+                if unchecked.count() or modal.count() or generate.count() or best.count():
+                    raise JobError('Page changed before photo selection.')
+
+            chooser = ready_chooser(page, check_picker, mark)
+            check_picker()
+            # The homepage invitation can appear after the upload input.
+            # Only a dialog or a separate control may submit the search.
+            homepage_start(page)
+            start = start.and_(page.locator(':not(main *)'))
+            if run.hashes != [sha256_image(photo)]:
+                raise JobError('Visit frame changed while opening the picker.')
+            guard()
         mark('browserReady')
-        field.set_input_files(str(photo), timeout=3500)
+        if chooser:
+            chooser.set_files(str(photo), timeout=3500)
+        else:
+            field.set_input_files(str(photo), timeout=3500)
         mark('fileSelected')
         deadline = time.monotonic() + timeout
+        start_deadline = min(deadline, time.monotonic() + SEARCH_START_TIMEOUT)
         observe_at = time.monotonic() + 5
         waiting = 'Start Search'
-        while time.monotonic() < deadline:
+        while time.monotonic() < (deadline if started else start_deadline):
             guard()
             check_access(login, verification, error)
             if decline_cookies(page, validate):
@@ -322,13 +376,13 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 mark('pdfVerified')
                 return step
             if not started:
-                if rejected.count() and not start.count() and not generate.count() and not best.count():
-                    # Standard search was disabled. Do not select Deep Search.
-                    return result('poor_quality')
                 dialogs = modal.count()
                 if dialogs > 1:
                     raise JobError('Ambiguous search dialogs.')
                 target = control(modal, r'^start search$', active=True) if dialogs else start
+                if rejected.count() and not target.count() and not generate.count() and not best.count():
+                    # Standard search was disabled. Do not select Deep Search.
+                    return result('poor_quality')
                 if unique(target, 'Start Search'):
                     guard()
                     submitted = time.monotonic()
@@ -404,7 +458,9 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 waiting, target = 'download confirmation', None
 
             if not downloads:
-                wait_for_change(page, target, blockers, deadline)
+                wait_for_change(page, target, blockers, deadline if started else start_deadline)
+        if not started:
+            mark('startTimedOut')
         raise JobError(f'Timed out waiting for {waiting}. No retry.')
     finally:
         page.remove_listener('download', received)

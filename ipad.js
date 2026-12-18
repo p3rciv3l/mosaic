@@ -2,6 +2,7 @@
 const $=selector=>document.querySelector(selector);
 const setup=$('#setup'), mirror=$('iframe'), video=$('video'), input=$('input');
 const lens=$('#lens'), toggle=$('#toggle');
+const windowControls=$('#window-controls'), resume=$('#resume');
 const testing=new URLSearchParams(location.search).get('preview')==='1';
 function showCamera(show){
   document.body.classList.toggle('preview',show);
@@ -94,7 +95,9 @@ function fail(text){
   current=null;
   if(s){
     clearTimeout(s.timer); clearInterval(s.pings);
-    if(s.channel?.readyState==='open')s.channel.send('{"action":"stop"}');
+    try{
+      if(s.channel?.readyState==='open')s.channel.send('{"action":"stop"}');
+    }catch{} // A closing or full channel must not prevent camera cleanup.
     s.stream?.getTracks().forEach(t=>t.stop());
     s.pc?.close();
     s.wake?.release().catch(()=>{});
@@ -102,7 +105,7 @@ function fail(text){
   }
   mirror.hidden=true;
   mirror.removeAttribute('srcdoc');
-  lens.hidden=toggle.hidden=true;
+  lens.hidden=toggle.hidden=windowControls.hidden=true;
   showCamera(false);
   $('#visual').insertBefore(video,$('#visual i'));
   video.srcObject=null; video.hidden=true; $('canvas').hidden=false;
@@ -122,11 +125,11 @@ function waitForIce(pc){
     };
   });
 }
-async function preview(){
+async function preview(s){
   const code=clean(input.value), host=address(code);
   if(!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection)
     throw Error('Open this page in Safari over HTTPS to use the camera.');
-  const s=current={origin:'http://'+host+':8879'};
+  s.origin='http://'+host+':8879';
   next.disabled=true; cancel.hidden=false; error.hidden=true;
   label.textContent='Opening camera…';
   const stream=await navigator.mediaDevices.getUserMedia({
@@ -191,14 +194,18 @@ async function preview(){
   if(current!==s)return;
   label.textContent='Connect'; next.disabled=false;
 }
+function updateWindowControls(){
+  windowControls.hidden=!current?.active||!!full();
+}
 async function enterMirror(s){
   const root=document.documentElement;
   if(!full()&&!s.windowed){
     try{
       if(root.requestFullscreen)await root.requestFullscreen({navigationUI:'hide'});
-      else if(root.webkitRequestFullscreen)root.webkitRequestFullscreen();
+      else if(root.webkitRequestFullscreen)await root.webkitRequestFullscreen();
       else throw Error();
     }catch{
+      if(current!==s||s.active)return;
       s.windowed=true;
       error.hidden=false;
       error.textContent='Safari declined full screen. Use a regular iPad Safari window, or continue with the toolbar.';
@@ -207,32 +214,31 @@ async function enterMirror(s){
     }
   }
   if(current!==s||s.channel.readyState!=='open')return;
+  if(s.active){updateWindowControls();return}
   error.hidden=true;
   lens.append(video); lens.hidden=false;
   video.play().catch(()=>{});
   toggle.hidden=!testing;
-  if(!s.active)showCamera(testing);
+  showCamera(testing);
   setup.hidden=true; mirror.hidden=false;
-  if(!s.active){
-    s.active=true;
-    mirror.srcdoc=s.html;
-    if(navigator.wakeLock)navigator.wakeLock.request('screen').then(lock=>{
-      if(current===s)s.wake=lock;else lock.release();
-    }).catch(()=>{});
-  }
+  s.active=true;
+  resume.hidden=!(root.requestFullscreen||root.webkitRequestFullscreen);
+  updateWindowControls();
+  mirror.srcdoc=s.html;
+  if(navigator.wakeLock)navigator.wakeLock.request('screen').then(lock=>{
+    if(current===s)s.wake=lock;else lock.release();
+  }).catch(()=>{});
   mirror.focus();
 }
+// Keep the live mirror visible if Safari returns to windowed mode.
 for(const event of ['fullscreenchange','webkitfullscreenchange']){
-  document.addEventListener(event,()=>{
-    if(current?.active&&!full()&&!current.windowed){
-      lens.hidden=toggle.hidden=true;
-      $('#visual').insertBefore(video,$('#visual i'));
-      mirror.hidden=true; setup.hidden=false;
-      $('h1').textContent='Resume';
-      $('#info').textContent='Tap to hide the Safari toolbar again. Cancel disconnects the camera.';
-    }
-  });
+  document.addEventListener(event,updateWindowControls);
 }
+resume.onclick=()=>{
+  if(!current?.active)return;
+  current.windowed=false;
+  return enterMirror(current);
+};
 // This bridge is only used inside the same-origin renderer frame.
 window.mosaicDisplay=receive=>{
   const s=current;
@@ -265,13 +271,15 @@ $('form').onsubmit=e=>{
   if(current?.paired){enterMirror(current);return}
   if(current?.payload){connect(current);return}
   if(current)return;
-  preview().catch(e=>{
+  const s=current={};
+  preview(s).catch(e=>{
+    if(current!==s)return;
     if(e.name==='NotAllowedError')fail('Allow camera access in Safari and try again.');
     else if(e.name==='NotFoundError')fail('No camera found. Open this link on the iPad.');
     else fail(e.message||'Could not start video. Please try again.');
   });
 };
-cancel.onclick=()=>fail('');
+cancel.onclick=$('#disconnect').onclick=()=>fail('');
 addEventListener('pagehide',()=>fail(''));
 document.addEventListener('visibilitychange',()=>{
   if(current?.active && document.hidden)fail('Camera paused. Scan the latest code on the Mac to resume.');

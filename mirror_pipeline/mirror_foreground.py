@@ -144,15 +144,6 @@ def _track(args, stop, update, tracker, bodies):
         faces = faces_in_frame(tracker,frame)
         if stop.is_set() or time.monotonic()-now > config.dropout:
             continue
-        if retry is not None and retry.is_set():
-            # The browser confirmed a rejected photo before submission. Only
-            # a new steady selection after the operator request may replace it.
-            retry.clear()
-            gate.reset()
-            samples.clear()
-            active = body = missing = None
-            update('cleared')
-            continue
         if active is not None:
             # Keep following the person's body even while the face is turned
             # away or cropped. A competing face is never a handoff signal.
@@ -161,7 +152,11 @@ def _track(args, stop, update, tracker, bodies):
             if now >= next_body:
                 people = bodies.detect(frame)
                 next_body = now + .10
-                tracked = follow_body(body, people) if body else associated_body(active, people)
+                tracked = follow_body(body, people) if body else None
+                if not tracked and face:
+                    # A step can move the torso outside the old box. Only a
+                    # matching face may anchor a replacement.
+                    tracked = associated_body(face, people)
                 if tracked:
                     body = tracked
                 body_seen = tracked is not None
@@ -176,8 +171,11 @@ def _track(args, stop, update, tracker, bodies):
                 elapsed = now-missing
                 if elapsed >= timeout:
                     gate.reset()
+                    samples.clear()
                     active = body = missing = None
                     update('cleared' if args.clear_after else 'departed')
+                    if retry is not None:
+                        retry.clear()
                 elif elapsed < .55:
                     update('present')
                 else:
@@ -185,11 +183,18 @@ def _track(args, stop, update, tracker, bodies):
             if monitor:
                 monitor(None, now-missing if missing is not None else 0, len(faces))
             last = now
-            continue
+            if retry is None or not retry.is_set():
+                continue
         if now < next_still:
             update('low_resolution')
             continue
         target,phase = primary(faces,frame.shape,live=getattr(args,'live',False) and not snapshot)
+        # During a retry, the leading face must be this frame's match for the
+        # tracked subject. A bystander or a missed match resets only the dwell.
+        if active is not None and target is not active:
+            gate.reset()
+            samples.clear()
+            continue
         if monitor:
             monitor(None, 0, len(faces))
         if target is None:
@@ -233,9 +238,15 @@ def _track(args, stop, update, tracker, bodies):
         else:
             image = jpeg(max(samples,key=lambda item:item[0])[1])
         samples.clear()
+        if active is not None:
+            # Retire the rejected visit before releasing its one-shot request.
+            update('cleared')
+            retry.clear()
+        else:
+            body = associated_body(target, bodies.detect(frame))
+            body_seen = body is not None
+            next_body = now + .10
         active, last = target, now
-        body = associated_body(active, bodies.detect(frame))
-        body_seen = body is not None
-        next_body = now + .10
         update('selected',[image],round(gate.dwell_elapsed*1000),now-gate.dwell_elapsed)
+        gate.reset()
         del image
