@@ -8,8 +8,8 @@ mirror while the Mac selects a steady frame. No microphone is used.
 | Mac launcher | What happens after full screen starts |
 | --- | --- |
 | **Start Wireless.command** | Local rehearsal with fictional results. No photo upload or saved captures. |
-| **Start Wireless Live.command** | Staffed installation. A steady foreground face starts one automatic PimEyes search for that visit, followed by public research. |
-| **Start Wireless Live Preview.command** | The same real searches with a mirrored camera preview on the iPad only. Tap **Hide camera** or **Show camera** to toggle the preview. |
+| **Start Wireless Live.command** | Staffed installation. A steady face starts a search. Up to three retries use fresh photos. The iPad stays silent on failure. |
+| **Start Wireless Live Preview.command** | The same real searches with a mirrored camera preview, attempt count and departure countdown on the iPad. Tap **Hide camera** or **Show camera** to toggle the preview. |
 
 ## Rehearse wirelessly
 
@@ -39,8 +39,8 @@ from `mirror_pipeline/` instead of the launcher. [Engineering notes](mirror_pipe
 ## Run live wireless visits
 
 **Obtain verbal consent before anyone enters camera view.** Explain that the
-system sends their selected photo to PimEyes, researches public sources and
-displays the name and findings, including on return during this session.
+system can send up to four photos per visit to PimEyes, research public sources and
+display the name and findings, including on return during this session.
 Matches can be wrong. Reports and external service records can persist.
 The software cannot check consent or distinguish namesakes.
 
@@ -64,14 +64,13 @@ The software cannot check consent or distinguish namesakes.
    after both the tracked body and face have been missing for 10 continuous
    seconds. Tracking uses geometry and can confuse people who trade places or
    overlap. A blocked request is never replayed within the same visit.
-5. If the Mac shows **Photo too blurry**, improve the light or move closer.
-   Click **Retry with a fresh photo** on the Mac and stay in view. Mosaic
-   waits for the tracked face to steady again. This option
-   requires an explicit quality rejection before a standard search started.
-   Submitted searches, no matches and uncertain outcomes cannot be retried.
-   If the picker fails to open within 6 seconds, no photo is selected.
-   If **Start Search** stays unavailable for 15 seconds after photo selection,
-   the Mac shows **Search didn’t start** and stops that attempt.
+5. When PimEyes reports no match or rejects a blurry photo, Mosaic waits
+   two seconds and selects a fresh photo of the same tracked visitor. It also
+   retries if the picker never opens or the search button never becomes ready.
+   It stops after four total attempts, on departure, or when a submission is
+   uncertain. Verification, new terms, sign-in and report errors stop the run.
+   The Mac shows each attempt. In preview mode the iPad also shows the reason,
+   a 10-second walk-away countdown, and the start of the next visit.
 6. Leaving full screen keeps the mirror and searches active. Tap **Resume full
    screen** or **Disconnect**. You can also close the iPad tab or press
    Control-C in Terminal to end the session. Restart

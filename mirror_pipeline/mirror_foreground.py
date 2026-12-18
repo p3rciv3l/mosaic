@@ -181,7 +181,9 @@ def _track(args, stop, update, tracker, bodies):
                 else:
                     update('absent' if args.clear_after else 'hidden')
             if monitor:
-                monitor(None, now-missing if missing is not None else 0, len(faces))
+                tracking = 'face' if face else 'body' if body_seen else 'away'
+                monitor(None, now-missing if missing is not None else 0, len(faces),
+                        tracking if active is not None else None)
             last = now
             if retry is None or not retry.is_set():
                 continue
@@ -195,7 +197,7 @@ def _track(args, stop, update, tracker, bodies):
             gate.reset()
             samples.clear()
             continue
-        if monitor:
+        if monitor and active is None:
             monitor(None, 0, len(faces))
         if target is None:
             if (phase != 'multiple' and gate.last_seen is not None and
@@ -238,15 +240,14 @@ def _track(args, stop, update, tracker, bodies):
         else:
             image = jpeg(max(samples,key=lambda item:item[0])[1])
         samples.clear()
-        if active is not None:
-            # Retire the rejected visit before releasing its one-shot request.
-            update('cleared')
-            retry.clear()
-        else:
+        phase = 'retake' if active is not None else 'selected'
+        if phase == 'selected':
             body = associated_body(target, bodies.detect(frame))
             body_seen = body is not None
             next_body = now + .10
         active, last = target, now
-        update('selected',[image],round(gate.dwell_elapsed*1000),now-gate.dwell_elapsed)
+        update(phase,[image],round(gate.dwell_elapsed*1000),now-gate.dwell_elapsed)
+        if phase == 'retake':
+            retry.clear()
         gate.reset()
         del image

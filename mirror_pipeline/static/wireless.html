@@ -18,8 +18,6 @@ a{color:white;text-underline-offset:.18em}
 footer{border-top:1px solid #414141;padding-top:18px;color:#bbb;font-size:15px}
 code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:white;letter-spacing:.03em;margin-top:14px;user-select:all}
 [hidden]{display:none}
-button{margin-top:1em;padding:14px 18px;background:#ff544a;color:black;border:0;border-radius:4px;font:700 18px Helvetica,Arial,sans-serif;letter-spacing:-.04em;cursor:pointer}
-button:disabled{opacity:.55}
 @media(max-width:680px){section{grid-template-columns:1fr;margin:4vh 0}img{max-width:280px;grid-row:1}p{max-width:100%}}
 </style>
 <main>
@@ -32,7 +30,6 @@ button:disabled{opacity:.55}
 </section>
 <section id="live" hidden><h1 id="phase"></h1><div>
   <small id="resolution"></small><p id="help"></p>
-  <button id="retry" hidden>Retry with a fresh photo</button>
   <p id="timings" hidden></p><p id="counts"></p>
 </div></section>
 <footer id="footer">Fictional results only. Keep Terminal open. Press Control-C there to stop.</footer>
@@ -44,7 +41,8 @@ const instructions={
   paired:['Paired','Start full screen on the iPad. Selection begins after that tap.'],
   intake:['Selected','Preparing a single photo.'],
   capturing:['Checking detail','Checking the camera-resolution crop on this Mac.'],
-  poor_quality:['Photo too blurry','PimEyes rejected the photo before search. Improve the light or move closer, then retry with a fresh photo.'],
+  poor_quality:['Photo too blurry','PimEyes rejected the last photo. No attempts remain.'],
+  retrying:['Retrying','Waiting briefly before taking a fresh photo.'],
   recapturing:['New photo','Waiting for a clear view of the same foreground face. Look toward the iPad.'],
   browser:['Opening search','Preparing the signed-in Chrome tab.'],
   opening_picker:['Opening picker','Waiting for Chrome to open the photo picker. No photo sent yet.'],
@@ -75,19 +73,7 @@ const instructions={
 const reasons={multiple:'More than one person detected.',jump:'Position changed abruptly.',
                stall:'Video briefly stalled.',left:'Visit ended on the iPad.'};
 let stamp='',last=0,when=0;
-const retry=el('retry');
 const footer=el('footer'), footerText=footer.textContent;
-let sending=false;
-retry.onclick=async()=>{
-  sending=retry.disabled=true;
-  try{
-    const response=await fetch('/retry',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:retry.dataset.id})});
-    if(!response.ok)throw Error();
-    retry.hidden=true;
-  }catch{
-    el('help').textContent='Could not confirm the retry. Checking this visit again.';
-  }finally{sending=false}
-};
 async function update(){
   try{
     const response=await fetch('/status',{cache:'no-store'});
@@ -103,24 +89,21 @@ async function update(){
       document.querySelector('img').src='/qr?v='+stamp;
       last=when=0;
     }else if(!s.code){
-      retry.hidden=!s.retry;
-      if(s.retry){
-        retry.dataset.id=s.retry;
-        retry.disabled=sending;
-      }
       const now=performance.now();
       const fps=when?Math.round(1000*(s.count-last)/(now-when)):0;
       const [title,hint]=instructions[s.status]||[s.status.replaceAll('_',' '),''];
       el('phase').textContent=title;
       const why=s.status==='wait_clear'?reasons[s.reason]:'';
-      const progress=s.empty>0?' Participant out of view for '+s.empty.toFixed(1)+' s.':'';
+      const progress=s.empty>0?' Clearing in '+Math.max(0,s.clearAfter-s.empty).toFixed(1)+' s.':'';
+      const cause=s.retryReason?instructions[s.retryReason][0]+'. ':'';
       const t=s.timings||{};
       const wait=t.startTimedOut!=null?t.startTimedOut-t.fileSelected:t.pickerTimedOut-t.pickerRequested;
       const delay=Number.isFinite(wait)?' Waited '+wait.toFixed(1)+' s.':'';
-      el('help').textContent=(why?why+' ':'')+hint+delay+progress;
+      el('help').textContent=(why?why+' ':'')+cause+hint+delay+progress;
       const stages=[['selected','Frame'],['fileSelected','Photo'],['searchStarted','Search started'],
                     ['resultsVisible','Results'],['pdfVerified','PDF']];
       const times=stages.filter(([key])=>t[key]!=null).map(([key,label])=>label+' '+t[key].toFixed(2)+' s');
+      if(s.visits&&times.length)times.unshift('Visit '+s.visits+' · Attempt '+s.attempt+' of '+s.limit);
       el('timings').hidden=!times.length;
       el('timings').textContent=times.join(' · ');
       el('resolution').textContent=s.size?s.size+'  /  '+fps+' fps':'Waiting for video';

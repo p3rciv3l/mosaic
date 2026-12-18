@@ -6,7 +6,7 @@ import {createContext, runInContext} from 'node:vm';
 
 const script=readFileSync(new URL('../ipad.js',import.meta.url),'utf8');
 
-function shell(){
+function shell(search='?preview=1'){
   const nodes=new Map(), events={}, classes=new Set();
   function node(key){
     if(!nodes.has(key))nodes.set(key,{
@@ -20,13 +20,40 @@ function shell(){
     addEventListener(type,fn){events[type]=fn}};
   root.requestFullscreen=async()=>{document.fullscreenElement=root;events.fullscreenchange()};
   const mediaDevices={};
-  const vm=createContext({document,navigator:{mediaDevices},location:{search:'?preview=1'},
+  const vm=createContext({document,navigator:{mediaDevices},location:{search},
     window:{addEventListener(){},RTCPeerConnection(){}},addEventListener(){},matchMedia:()=>({matches:false}),
     URLSearchParams,TextEncoder,clearTimeout,clearInterval});
   const run=code=>runInContext(code,vm);
   run(script);
   return {run,node,mediaDevices,document,events,classes};
 }
+
+test('test overlay follows three retries, departure, return, clear and next arrival',()=>{
+  const {run,node}=shell();
+  run('current={active:true, live:true}');
+  function show(status,attempt=1,empty=0,visits=1){
+    const data={status,attempt,limit:4,visits,empty,clearAfter:10,retryReason:'no_match'};
+    run('showProgress(current,'+JSON.stringify(data)+')');
+    return node('#visit').textContent+' / '+node('#stage').textContent;
+  }
+  for(let i=1;i<=3;i++)assert.match(show('retrying',i),new RegExp('Retry '+i+' of 3 / No match'));
+  assert.match(show('no_match',4),/Leave the frame for 10 s/);
+  run('showProgress(current,{status:"no_match",attempt:4,limit:4,visits:1,tracking:"body",clearAfter:10})');
+  assert.match(node('#visit').textContent,/Body in view/);
+  assert.match(show('revealed',4,9.9),/Clearing in 0.1 s/);
+  assert.match(show('revealed',4),/Back in view/);
+  show('revealed',4,9.9);
+  assert.match(show('position'),/Visit 1 cleared · Next visit 2/);
+  assert.match(show('searching',1,0,2),/Visit 2 · Attempt 1 of 4/);
+});
+
+test('installation mode ignores preview updates even when a search fails',()=>{
+  const {run,node}=shell('');
+  node('#progress').hidden=true;
+  run('showProgress({active:true,live:true},{status:"no_match",attempt:4,limit:4})');
+  assert.equal(node('#progress').hidden,true);
+  assert.equal(node('#stage').textContent,undefined);
+});
 
 test('fullscreen exit keeps the live display and resume preserves the preview choice',async()=>{
   const {run,node,document,events,classes}=shell();

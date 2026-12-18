@@ -32,6 +32,8 @@ from reveal_sources import MAX_REPORT, Page, read_report, space, warm_reader
 
 STATIC = Path(__file__).resolve().with_name('static')
 NAME_TARGET_MS = 45_000
+MAX_ATTEMPTS = 4
+RETRY_DELAY = 2
 
 
 def background(fn, *args):
@@ -65,6 +67,7 @@ class Installation:
         self.shutdown = threading.Event()
         self.last_display = time.monotonic()
         self.finished_at = None
+        self.attempt = 1
         self.consumed = False
         self.last_progress = None
         self.history = ShownFacts(replay=not (args.once or args.fixed)) if args.live else None
@@ -182,7 +185,10 @@ class Installation:
                         or now - self.last_display > 5):
                     self.end(run)
                     continue
-                if run.phase in ('complete', 'no_match', 'blocked'):
+                if run.phase == 'retrying':
+                    if run.elapsed() >= run.timings['retryQueued'] + RETRY_DELAY:
+                        self.args.retry.set()
+                elif run.phase in ('complete', 'no_match', 'blocked'):
                     if self.finished_at is None:
                         self.finished_at = now
                         print(f'Visit {run.phase}. Timings in seconds except steadyMs {run.timings}', flush=True)
@@ -272,7 +278,17 @@ class Installation:
                 elif phase in ('hidden', 'present'):
                     if run:
                         run.hide_for_absence(phase == 'hidden')
-                elif phase == 'selected':
+                elif phase in ('selected', 'retake'):
+                    if phase == 'retake':
+                        if (not run or run.phase != 'retrying' or self.attempt >= MAX_ATTEMPTS
+                                or not self.args.retry.is_set()):
+                            return
+                        self.end(run)
+                        self.args.retry.clear()
+                        self.attempt += 1
+                        run = None
+                    elif not run:
+                        self.attempt = 1
                     if run or self.consumed or self.shutdown.is_set():
                         return
                     if self.desktop and self.desktop.owner_authorized and (
@@ -428,10 +444,40 @@ class Installation:
         except Exception as exc:
             self.fail(run, exc)
 
+    def finish_attempt(self, run, outcome):
+        """Retry only a definitive failure, never an uncertain submission or a report."""
+        if not getattr(self.args, 'foreground', False) or not self.args.live:
+            run.status(outcome)
+            return
+        with run.lock:
+            submitted = 'searchStarted' in run.timings
+            if run.cancel.is_set():
+                return
+            expected = ('no_match',) if submitted else ('poor_quality', 'picker_timeout', 'start_timeout')
+            if run.name or 'reportRequested' in run.timings or outcome not in expected:
+                run.status('blocked')
+                return
+            if run.scratch:
+                run.scratch.cleanup()
+                run.scratch = None
+            run.photos.clear()
+            run.hashes.clear()
+            if self.attempt >= MAX_ATTEMPTS:
+                run.status(outcome)
+                return
+            run.timings['retryQueued'] = run.elapsed()
+            run.status('retrying', outcome)
+            print(f'Attempt {self.attempt} ended ({outcome}). Waiting for a new steady photo.', flush=True)
+
     def fail(self, run, exc):
         if not run.cancel.is_set():
             reason = str(exc) if (self.desktop or self.session) and isinstance(exc, codex.JobError) else type(exc).__name__
             print(f'Visit stopped at {run.phase} ({reason}).', flush=True)
+            if run.phase == 'browser' and getattr(self.args, 'foreground', False):
+                if 'pickerTimedOut' in run.timings:
+                    return self.finish_attempt(run, 'picker_timeout')
+                if 'startTimedOut' in run.timings:
+                    return self.finish_attempt(run, 'start_timeout')
             run.status('blocked')
 
     def handoff(self, run, photos):
@@ -510,19 +556,8 @@ class Installation:
                         status = step['status']
                         if status == 'downloaded':
                             done.set()
-                        elif status == 'no_match':
-                            run.status('no_match')
-                            return
-                        elif (status == 'poor_quality' and getattr(self.args, 'foreground', False)
-                              and 'searchStarted' not in run.timings):
-                            # Waiting for a manual retry needs only the visit ID.
-                            # Release the rejected camera image immediately.
-                            if run.scratch:
-                                run.scratch.cleanup()
-                                run.scratch = None
-                            run.photos.clear()
-                            run.hashes.clear()
-                            run.status('poor_quality')
+                        elif status == 'no_match' or (status == 'poor_quality' and getattr(self.args, 'foreground', False)):
+                            self.finish_attempt(run, status)
                             return
                         elif driver:
                             print(f'Browser search stopped ({status}). No second search submitted.', flush=True)

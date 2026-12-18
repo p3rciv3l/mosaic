@@ -4,6 +4,46 @@ const setup=$('#setup'), mirror=$('iframe'), video=$('video'), input=$('input');
 const lens=$('#lens'), toggle=$('#toggle');
 const windowControls=$('#window-controls'), resume=$('#resume');
 const testing=new URLSearchParams(location.search).get('preview')==='1';
+const progress=$('#progress');
+const stages={
+  opening:'Starting camera',position:'Ready for the next person',steady:'Hold steady',
+  face_camera:'Face the camera',multiple:'Move a little closer',low_resolution:'Waiting for a clearer view',
+  capturing:'Checking the photo',intake:'Preparing the photo',browser:'Opening PimEyes',
+  opening_picker:'Opening photo picker',uploaded:'Photo selected · Waiting for search',
+  searching:'Searching',report_pending:'Waiting for the report',reading:'Reading the report',
+  research:'Checking sources',sending:'Sending results',revealed:'Results on screen',
+  poor_quality:'Photo too blurry',no_match:'No match',start_timeout:'Search didn’t start',
+  picker_timeout:'Picker unavailable',blocked:'Search stopped',not_shown:'No result displayed',
+  hidden:'Waiting for a clear view',wait_clear:'Waiting for departure'
+};
+function showProgress(s,d){
+  if(!testing||!s.active||!s.live)return;
+  const {status,attempt,limit,visits,empty,clearAfter,retryReason}=d;
+  const waiting=['opening','position','steady','face_camera','multiple','low_resolution','capturing'].includes(status);
+  const retrying=status==='retrying'||status==='recapturing';
+  const final=attempt===limit&&['poor_quality','no_match','start_timeout','picker_timeout'].includes(status);
+  let label=waiting?'Next visit '+(visits+1):'Visit '+visits+' · Attempt '+attempt+' of '+limit;
+  let detail=stages[status]||'Waiting for a clear view';
+  if(waiting&&visits)label='Visit '+visits+' cleared · Next visit '+(visits+1);
+  if(retrying){
+    label='Visit '+visits+' · Retry '+attempt+' of '+(limit-1);
+    detail=(stages[retryReason]||'Try again')+' · '+(status==='retrying'?'Retrying shortly':'Hold steady for a new photo');
+  }
+  if(final)detail+=' · Leave the frame for '+clearAfter+' s to reset';
+  if(d.tracking==='body')label+=' · Body in view';
+  else if(d.tracking==='face')label+=' · Face in view';
+  if(empty>=.5){
+    label='Visit '+visits+' · Out of view';
+    detail='Clearing in '+Math.max(0,clearAfter-empty).toFixed(1)+' s';
+    s.away=true;
+  }else if(s.away){
+    if(!waiting)detail='Back in view · '+detail;
+    s.away=false;
+  }
+  $('#visit').textContent=label;
+  $('#stage').textContent=detail;
+  progress.hidden=false;
+}
 function showCamera(show){
   document.body.classList.toggle('preview',show);
   toggle.textContent=show?'Hide camera':'Show camera';
@@ -105,7 +145,7 @@ function fail(text){
   }
   mirror.hidden=true;
   mirror.removeAttribute('srcdoc');
-  lens.hidden=toggle.hidden=windowControls.hidden=true;
+  lens.hidden=toggle.hidden=windowControls.hidden=progress.hidden=true;
   showCamera(false);
   $('#visual').insertBefore(video,$('#visual i'));
   video.srcObject=null; video.hidden=true; $('canvas').hidden=false;
@@ -168,6 +208,7 @@ async function preview(s){
     s.last=Date.now();
     const message=JSON.parse(e.data);
     if(message.still){sendStill(s,message.still);return}
+    if(message.diagnostics){showProgress(s,message.diagnostics);return}
     lens.classList.toggle('dim',Boolean(message.name));
     s.latest=e.data;
     if(!s.paired){
@@ -176,7 +217,7 @@ async function preview(s){
       $('header span').textContent=live?'Live visits':'Fictional rehearsal';
       $('h1').textContent='Connected';
       $('#info').textContent=live?
-        'Obtain verbal consent before each arrival. Each visit sends one photo to PimEyes automatically and displays the name and public findings here. A return can show earlier findings. Matches can be wrong.':
+        'Get verbal consent before entry. Each visit can send up to four fresh photos to PimEyes automatically and display a name and public findings here. A return can show earlier findings. Matches can be wrong.':
         'Enter full screen and hold still for a fictional reveal. The screen stays black between visits.';
       label.textContent=live?'Start live · full screen':'Enter full screen'; next.disabled=false;
     }
@@ -244,7 +285,7 @@ window.mosaicDisplay=receive=>{
   const s=current;
   if(!s?.active)return;
   s.receive=receive;
-  s.channel.send(JSON.stringify({action:'ready',mode:s.live?'live-verbal-v1':'rehearsal',still:true}));
+  s.channel.send(JSON.stringify({action:'ready',mode:s.live?'live-verbal-v2':'rehearsal',still:true}));
   if(s.latest)receive(s.latest);
   return data=>{
     if(s===current && s.channel.readyState==='open')s.channel.send(JSON.stringify(data));

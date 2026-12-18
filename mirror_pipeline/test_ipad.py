@@ -53,7 +53,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
         receiver.display_view(run)
         self.assertEqual(receiver.status, 'uploaded')
         run.timings.update(startTimedOut=16.17)
-        run.status('blocked')
+        run.status('start_timeout')
         view = receiver.display_view(run)
         self.assertNotIn('timings', view)
         receiver.app.camera_phase = 'wait_clear'
@@ -63,37 +63,95 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
         receiver.display_view(Visit())
         self.assertEqual(receiver.timings, {})
 
-    async def test_retry_only_once_for_current_rejected_unsubmitted_photo(self):
+    async def test_four_fresh_attempts_then_wait_for_departure(self):
         with (patch('mirror_reveal.FACE_MODEL', Path(__file__)),
-              patch('mirror_playwright.SessionBrowser'), tempfile.TemporaryDirectory() as folder):
+              patch('mirror_playwright.SessionBrowser'), tempfile.TemporaryDirectory() as folder,
+              patch('mirror_reveal.RETRY_DELAY', 0)):
             app = Installation(settings(['--source', 'ipad', '--live', '--playwright',
                                          '--downloads', folder, '--detector', __file__]))
-            receiver = WirelessVisit(live_app=app)
+            receiver = WirelessVisit(live_app=app, preview=True)
             self.addAsyncCleanup(receiver.close)
-            run = Visit(history=app.history)
-            app.activate(run, receiver.display)
-            for phase in ('browser', 'no_match', 'blocked'):
-                run.status(phase)
-                self.assertFalse(receiver.retry_photo(run.id))
-            run.scratch = tempfile.TemporaryDirectory(dir=folder)
-            photo = Path(run.scratch.name) / 'frame.jpg'
-            photo.write_bytes(b'synthetic')
-            run.photos = [photo]
-            run.hashes = ['synthetic']
-            app.session.search.return_value = {'status': 'poor_quality'}
-            app.chrome(run)
-            self.assertEqual(run.phase, 'poor_quality')
-            self.assertFalse(photo.exists())
-            self.assertEqual((run.photos, run.hashes), ([], []))
-            self.assertFalse(receiver.retry_photo('stale'))
-            run.timings['searchStarted'] = 0
-            self.assertFalse(receiver.retry_photo(run.id))
-            del run.timings['searchStarted']
-            self.assertTrue(receiver.retry_photo(run.id))
-            self.assertTrue(app.args.retry.is_set())
-            receiver.display_view(run)
-            self.assertEqual(receiver.status, 'recapturing')
-            self.assertFalse(receiver.retry_photo(run.id))
+            app.displays[receiver.display] = object()
+            app.owner = receiver.display
+            receiver.ready = receiver.started = True
+            stop = app.camera_stop = threading.Event()
+            app.last_frame = time.monotonic()
+            watcher = threading.Thread(target=app.watch, daemon=True)
+            watcher.start()
+            recorded = []
+            errors = []
+            def simulate(args, stopped, update):
+                try:
+                    for i, outcome in enumerate(('poor_quality', 'picker_timeout', 'start_timeout', 'no_match'), 1):
+                        update('selected' if i == 1 else 'retake', [bytes([i])], 250, time.monotonic()-.25)
+                        run = app.current
+                        recorded.append(run.id)
+                        self.assertEqual(app.attempt, i)
+                        self.assertFalse(receiver.retry.is_set())
+                        receiver.submit(run, time.monotonic())
+                        self.assertEqual(run.phase, 'intake')
+                        run.status('browser')
+                        run.scratch = tempfile.TemporaryDirectory(dir=folder)
+                        photo = Path(run.scratch.name) / 'frame.jpg'
+                        photo.write_bytes(b'synthetic')
+                        run.photos, run.hashes = [photo], ['synthetic']
+                        if outcome == 'no_match':
+                            run.timings['searchStarted'] = 1
+                        if outcome.endswith('_timeout'):
+                            run.timings['pickerTimedOut' if i == 2 else 'startTimedOut'] = 2
+                            app.fail(run, TimeoutError())
+                        else:
+                            app.session.search.return_value = {'status': outcome}
+                            app.chrome(run)
+                        self.assertFalse(photo.exists())
+                        self.assertEqual((run.photos, run.hashes), ([], []))
+                        if i < 4:
+                            self.assertEqual(run.phase, 'retrying')
+                            self.assertTrue(receiver.retry.wait(1))
+                            receiver.display_view(run)
+                            self.assertEqual(receiver.status, 'recapturing')
+                            self.assertEqual(receiver.diagnostics()['retryReason'], outcome)
+                    self.assertEqual(run.phase, 'no_match')
+                    self.assertFalse(receiver.retry.wait(.25))
+                    update('retake', [b'bad'], 250, time.monotonic()-.25)
+                    self.assertIs(app.current, run)
+                    self.assertEqual(receiver.visit_count, 1)
+                    update('cleared')
+                    update('selected', [b'fresh'], 250, time.monotonic()-.25)
+                    receiver.submit(app.current, time.monotonic())
+                    self.assertEqual(app.attempt, 1)
+                    self.assertEqual(receiver.visit_count, 2)
+                except Exception as exc:
+                    errors.append(exc)
+            try:
+                with patch('mirror_reveal.follow', side_effect=simulate), patch('mirror_reveal.background'):
+                    app.camera(stop)
+            finally:
+                app.shutdown.set()
+                watcher.join(1)
+            if errors:
+                raise errors[0]
+            self.assertEqual(len(set(recorded)), 4)
+            self.assertEqual(receiver.submissions, 5)
+
+    async def test_uncertain_search_or_report_failure_never_schedules_a_retake(self):
+        with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
+            receiver = WirelessVisit()
+        self.addAsyncCleanup(receiver.close)
+        app = receiver.app
+        app.args.live = True
+        for timings, status in [({}, 'blocked'), ({'searchStarted': 1}, 'poor_quality'),
+                                ({'searchStarted': 1, 'reportRequested': 2}, 'no_match')]:
+            run = Visit()
+            run.timings.update(timings)
+            run.status('browser')
+            if status == 'blocked':
+                app.fail(run, TimeoutError())
+            else:
+                app.finish_attempt(run, status)
+            self.assertEqual(run.phase, 'blocked')
+            self.assertNotIn('retryQueued', run.timings)
+            self.assertFalse(receiver.retry.is_set())
 
     async def test_only_requested_still_chunks_join_in_channel_order(self):
         with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
@@ -214,7 +272,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             receiver.message('{"action":"ready","mode":"rehearsal"}')
             receiver.submit(first, time.monotonic())
             launch.assert_not_called()
-            receiver.message('{"action":"ready","mode":"live-verbal-v1"}')
+            receiver.message('{"action":"ready","mode":"live-verbal-v2"}')
             receiver.submit(first, time.monotonic())
             receiver.submit(first, time.monotonic())
             self.assertEqual(first.consent['source'], 'verbal consent')

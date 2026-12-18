@@ -92,9 +92,9 @@ class ForegroundTests(unittest.TestCase):
     def test_retry_waits_for_a_new_dwell_by_the_tracked_face(self):
         left, right = dict(MAIN,x=.12), dict(MAIN,x=.56)
         events = self.stream([[left]]*16 + [[right]]*60 + [[left]]*30, retry_at=16)
-        self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')],
-                         ['selected', 'cleared', 'selected'])
-        retry_pick = [e for e in events if e[0] == 'selected'][1]
+        self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared','retake')],
+                         ['selected', 'retake'])
+        retry_pick, = [e for e in events if e[0] == 'retake']
         self.assertGreaterEqual(retry_pick[3], 76/30 - .001)
         self.assertGreaterEqual(retry_pick[2], 240)
 

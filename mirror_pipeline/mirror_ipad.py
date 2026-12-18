@@ -21,10 +21,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import qrcode
 from qrcode.image.svg import SvgPathImage
 
-from mirror_reveal import Installation, background, settings, warm_reader
+from mirror_reveal import MAX_ATTEMPTS, Installation, background, settings, warm_reader
 from reveal_codex import JobError
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=6'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=7'
 PORT = 8879
 STATIC = Path(__file__).resolve().with_name('static')
 PAIR_TTL = 15 * 60
@@ -103,7 +103,9 @@ class WirelessFrames:
 class WirelessVisit:
     """One peer, camera, display owner and visit history per pairing."""
 
-    def __init__(self, diagnostic=False, live_app=None):
+    def __init__(self, diagnostic=False, live_app=None, preview=False):
+        self.preview = preview
+        self.visit_count = 0
         self.app = live_app or Installation(settings(
             ['--source', 'ipad'] + (['--select-only'] if diagnostic else [])))
         args = self.app.args
@@ -129,6 +131,7 @@ class WirelessVisit:
         self.last_ping = self.created = time.monotonic()
         self.started = False
         self.status = 'Connecting'
+        self.retry_reason = ''
         self.peer.on('datachannel', self.on_channel)
         self.peer.on('track', self.on_track)
 
@@ -137,9 +140,8 @@ class WirelessVisit:
             if self.peer.connectionState in ('failed', 'closed'):
                 self.done.set()
 
-    def monitor(self, reason, empty, count):
-        # Only anonymous gate state goes to the operator on loopback.
-        self.progress = dict(reason=reason, empty=round(empty, 1), visible=count)
+    def monitor(self, reason, empty, count, tracking=None):
+        self.progress = dict(reason=reason, empty=round(empty, 1), visible=count, tracking=tracking)
 
     def on_track(self, track):
         if track.kind != 'video' or self.video is not None:
@@ -195,16 +197,6 @@ class WirelessVisit:
             return None
         return cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
 
-    def retry_photo(self, identifier):
-        with self.app.lock:
-            run = self.app.current
-            if (not self.app.args.live or not run or run.id != identifier
-                    or run.phase != 'poor_quality' or 'searchStarted' in run.timings
-                    or self.done.is_set() or self.retry.is_set()):
-                return False
-            self.retry.set()
-            return True
-
     def message(self, raw):
         if isinstance(raw, bytes):
             if self.pending and 17 < len(raw) <= 16017:
@@ -228,7 +220,7 @@ class WirelessVisit:
                 if action == 'ping':
                     self.last_ping = self.app.last_display = time.monotonic()
                 elif action == 'ready' and data.get('mode') == (
-                        'live-verbal-v1' if self.app.args.live else 'rehearsal'):
+                        'live-verbal-v2' if self.app.args.live else 'rehearsal'):
                     self.ready = True
                     self.native = data.get('still') is True
                 elif action == 'stop':
@@ -266,7 +258,9 @@ class WirelessVisit:
             app.start(dict(id=run.id, agreed=True, chrome=True), display=self.display,
                       prearranged=True)
             self.submissions += 1
-            print(f'Visit {self.submissions} · one fresh selection approved by verbal consent.', flush=True)
+            if app.attempt == 1:
+                self.visit_count += 1
+            print(f'Visit {self.visit_count} · attempt {app.attempt}/{MAX_ATTEMPTS} · fresh photo.', flush=True)
 
     def display_view(self, run):
         """Keep transport interruptions separate from browser cancellation."""
@@ -292,19 +286,13 @@ class WirelessVisit:
             else:
                 status = 'revealed' if app.args.live else 'Fictional reveal'
                 self.last_outcome = status
-        elif status == 'poor_quality' and self.retry.is_set():
+        elif status == 'retrying' and self.retry.is_set():
             status = 'recapturing'
-        elif status in ('blocked', 'no_match'):
-            if status == 'blocked':
-                if 'pickerTimedOut' in self.timings:
-                    status = 'picker_timeout'
-                elif 'startTimedOut' in self.timings:
-                    status = 'start_timeout'
+        elif status in ('blocked', 'no_match', 'poor_quality', 'picker_timeout', 'start_timeout'):
             self.last_outcome = status
         elif not run and self.last_visit and not self.last_outcome:
             self.last_outcome = 'not_shown'
-        if status == 'wait_clear' and self.last_outcome in (
-                'blocked', 'no_match', 'not_shown', 'picker_timeout', 'start_timeout'):
+        if status == 'wait_clear' and self.last_outcome and self.last_outcome != 'revealed':
             status = self.last_outcome
         if status == 'browser' and run:
             if 'reportRequested' in run.timings:
@@ -316,12 +304,19 @@ class WirelessVisit:
             elif 'pickerRequested' in run.timings:
                 status = 'opening_picker'
         self.status = status
+        self.retry_reason = run.note if run and run.phase == 'retrying' else ''
         return view
+
+    def diagnostics(self):
+        return dict(status=self.status, attempt=self.app.attempt, limit=MAX_ATTEMPTS,
+                    visits=self.visit_count, retryReason=self.retry_reason,
+                    clearAfter=self.app.args.clear_after or self.app.args.capture.leave,
+                    **self.progress)
 
     async def run(self):
         app = self.app
         self.loop = asyncio.get_running_loop()
-        previous, heartbeat = None, 0
+        previous, last_diagnostics, heartbeat = None, None, 0
         while not self.done.is_set():
             now = time.monotonic()
             ch = self.channel
@@ -363,6 +358,11 @@ class WirelessVisit:
                 view = self.display_view(run)
                 if self.status != 'wait_clear':
                     self.left = False
+            if self.preview and app.args.live:
+                info = self.diagnostics()
+                if info != last_diagnostics:
+                    ch.send(json.dumps({'diagnostics': info}))
+                    last_diagnostics = info
             if previous != view or now >= heartbeat:
                 ch.send(json.dumps(view))
                 if run and view.get('facts') and previous != view:
@@ -385,6 +385,7 @@ class WirelessVisit:
 class Station:
     def __init__(self, host, diagnostic=False, live_app=None, preview=False):
         self.host = host
+        self.preview = preview
         self.site = SITE + ('&preview=1' if preview else '')
         self.diagnostic = diagnostic
         self.live_app = live_app
@@ -412,7 +413,7 @@ class Station:
             offer = unseal(code, raw, b'offer')
         except (ValueError, InvalidTag):
             raise web.HTTPForbidden() from None
-        visit = self.visit = WirelessVisit(self.diagnostic, self.live_app)
+        visit = self.visit = WirelessVisit(self.diagnostic, self.live_app, self.preview)
         self.rotate()  # an old offer cannot be replayed, even after a disconnect
         try:
             answer = await asyncio.wait_for(visit.answer(offer), 12)
@@ -449,19 +450,11 @@ class Station:
             raise web.HTTPForbidden()
         if not self.visit and time.monotonic() >= self.expiry:
             self.rotate()
-        if request.path == '/retry':
-            if (request.headers.get('Origin') != f'http://127.0.0.1:{PORT}'
-                    or request.content_type != 'application/json'):
-                raise web.HTTPForbidden()
-            data = await request.json()
-            if not self.visit or not isinstance(data, dict) or not self.visit.retry_photo(data.get('id')):
-                raise web.HTTPConflict()
-            return web.json_response({'ok': True})
         if request.path == '/':
             html = (STATIC / 'wireless.html').read_text()
             if self.live_app:
                 html = html.replace('Wireless rehearsal', 'Live visits').replace(
-                    'Fictional results only.', 'Verbal consent before entry. One automatic search per visit.')
+                    'Fictional results only.', 'Verbal consent before entry. Up to four automatic searches per visit.')
             return web.Response(text=html, content_type='text/html')
         if request.path == '/qr':
             if self.visit:
@@ -470,13 +463,11 @@ class Station:
             return web.Response(body=img.to_string(), content_type='image/svg+xml')
         if self.visit:
             frames = self.visit.frames
-            progress = self.visit.progress.copy()
+            progress = self.visit.diagnostics()
             if self.visit.left:
                 progress['reason'] = 'left'
-            if self.visit.status == 'poor_quality' and not self.visit.retry.is_set():
-                progress['retry'] = self.visit.last_visit
-            return web.json_response(dict(status=self.visit.status, size=frames.size,
-                                          visits=self.visit.submissions, outcome=self.visit.last_outcome,
+            return web.json_response(dict(size=frames.size,
+                                          attempts=self.visit.submissions, outcome=self.visit.last_outcome,
                                           timings=self.visit.timings,
                                           painted=self.visit.painted, count=frames.received,
                                           skipped=frames.overwritten, **progress))
@@ -496,7 +487,6 @@ async def serve(host, diagnostic, launch, live_app=None, preview=False):
     local = web.Application(middlewares=[no_cache])
     for path in ('/', '/qr', '/status'):
         local.router.add_get(path, station.operator)
-    local.router.add_post('/retry', station.operator)
     lan = web.Application(middlewares=[no_cache], client_max_size=32768)
     lan.router.add_get('/pair', station.pairing)
     lan.router.add_post('/pair', station.pairing)
