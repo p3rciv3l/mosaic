@@ -8,7 +8,7 @@ mirror while the Mac selects a steady frame. No microphone is used.
 | Mac launcher | What happens after full screen starts |
 | --- | --- |
 | **Start Wireless.command** | Local rehearsal with fictional results. No photo upload or saved captures. |
-| **Start Wireless Live.command** | Staffed installation. One automatic PimEyes search per steady arrival, followed by public research. |
+| **Start Wireless Live.command** | Staffed installation. A steady foreground face starts one automatic PimEyes search for that visit, followed by public research. |
 
 ## Rehearse wirelessly
 
@@ -20,8 +20,9 @@ mirror while the Mac selects a steady frame. No microphone is used.
    A temporary tab exchanges encrypted connection details with the Mac and closes.
    Tap **Enter full screen**. Keep the mirror tab in the foreground. The screen
    stays black between visits. iPadOS can still show its camera privacy indicator.
-4. Stand alone in view, hold still, then step away for 10 seconds. The fictional
-   text should clear and a fresh arrival should trigger a new selection.
+4. Center your face and hold still. Other people can stay in the background.
+   Move away for 10 seconds. The fictional text should clear and a fresh
+   foreground arrival should trigger a new selection.
    Close the iPad tab or press Control-C in Terminal to stop. Reconnect with a fresh code.
 
 GitHub Pages serves the app over HTTPS. The pairing key is in the URL fragment
@@ -49,12 +50,15 @@ The software cannot check consent or distinguish namesakes.
    **Live visits** window. The Mac shows connection and visit status.
 3. In Safari tap **Start camera**, **Connect**, then **Start live · full screen**.
    This arms the whole session. Keep the setup operator out of view. There is no
-   per-person button. Every fresh steady single-person arrival can start a real
+   per-person button. Every fresh steady foreground arrival can start a real
    search and consume account capacity.
-4. Keep one person in frame through the reveal. Between visitors, wait until the
-   Mac says **Ready** after 10 seconds continuously empty. A second person, a
-   sudden jump or a stalled stream can interrupt the visit. A blocked or uncertain
-   request is never automatically retried for that visit.
+4. The participant faces the iPad and stays through the reveal. Background people
+   can remain. Mosaic weighs face size, position and pose. If two faces compete,
+   one can move closer. The selected crop excludes other detected faces.
+   A distinct foreground replacement can take over after 1.2 seconds and a fresh
+   steady selection. Otherwise the visit clears after 10 seconds without the
+   tracked face. Tracking uses geometry and can confuse people who trade places
+   or move abruptly. A blocked request is never replayed within the same visit.
 5. Close the iPad tab or press Control-C in Terminal to end the session. Restart
    the launcher for a new live pairing. Keep Chrome debugging enabled.
 

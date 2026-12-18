@@ -30,7 +30,7 @@ DEVTOOLS_PORT = Path.home() / 'Library/Application Support/Google/Chrome/DevTool
 def connect_regular_chrome(engine):
     """Support Chrome's remote debugging toggle as well as the normal CDP URL."""
     connect = engine.chromium.connect_over_cdp
-    options = dict(is_local=True, no_defaults=True, timeout=30000)
+    options = dict(is_local=True, no_defaults=True, timeout=120000)
     try:
         return connect('http://127.0.0.1:9222', **options)
     except Error as exc:

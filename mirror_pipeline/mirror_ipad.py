@@ -106,6 +106,7 @@ class WirelessVisit:
             ['--source', 'ipad'] + (['--select-only'] if diagnostic else [])))
         args = self.app.args
         self.frames = args.source = WirelessFrames()
+        args.foreground = True
         args.monitor = self.monitor
         self.progress = {}
         self.left = False

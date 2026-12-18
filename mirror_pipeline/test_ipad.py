@@ -15,7 +15,6 @@ import numpy as np
 from mirror_ipad import WirelessVisit, WirelessFrames, code_for, seal, unseal
 from mirror_reveal import Installation, settings
 from reveal_research import Visit
-from mirror_presence import Person
 
 
 class WirelessTests(unittest.TestCase):
@@ -42,10 +41,16 @@ class WirelessTests(unittest.TestCase):
 
 class PeerTests(unittest.IsolatedAsyncioTestCase):
     async def test_fictional_reveal_paint_and_disconnect_across_real_webrtc(self):
+        class Pattern(VideoStreamTrack):
+            async def recv(self):
+                frame = await super().recv()
+                frame.planes[0].update(bytes(range(256)) * (frame.planes[0].buffer_size // 256))
+                return frame
+
         with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
             receiver = WirelessVisit()
         sender = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-        sender.addTrack(VideoStreamTrack())
+        sender.addTrack(Pattern())
         channel = sender.createDataChannel('mosaic')
         revealed = asyncio.Event()
         views = []
@@ -62,8 +67,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                 revealed.set()
 
         task = None
-        with patch('mirror_capture.PersonDetector') as people, patch('mirror_live.FaceDetector') as faces:
-            people.return_value.detect.return_value = [Person(.2, .1, .6, .8)]
+        with patch('mirror_live.FaceDetector') as faces:
             faces.return_value.rectangles.return_value = [dict(x=.1, y=.1, w=.6, h=.6)]
             try:
                 await sender.setLocalDescription(await sender.createOffer())

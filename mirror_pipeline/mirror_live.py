@@ -75,6 +75,10 @@ def _compatible_boxes(previous, current):
 
 def follow(args, stop, update):
     """Keep detectors warm across visits. Require a fresh dwell after each clear."""
+    if getattr(args, 'foreground', False):
+        from mirror_foreground import follow_foreground
+        with closing(args.source), closing(FaceDetector()) as tracker:
+            return follow_foreground(args, stop, update, tracker)
     config = args.capture
     clear_after = getattr(args, 'clear_after', None)
     if clear_after is not None:

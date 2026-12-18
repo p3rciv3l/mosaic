@@ -45,11 +45,11 @@ const instructions={
   no_match:['No match','Step out of view for 10 seconds to reset.'],
   hidden:['Paused','The participant left before the search. Keep the frame empty for 10 seconds.'],
   opening:['Starting up','The camera is connected. Loading the detectors.'],
-  position:['Ready','Face the iPad alone. Center your head and shoulders about an arm’s length away.'],
+  position:['Ready','Look toward the iPad. Center the main face about an arm’s length away.'],
   face_camera:['Face the iPad','Look toward the front camera in good light.'],
   steady:['Hold still','Keep your face in view for a moment.'],
-  multiple:['One at a time','Keep only one person in view.'],
-  wait_clear:['Step away','Keep the whole frame empty for 10 seconds. Wait for Ready before coming back.'],
+  multiple:['Looking for a lead','Two faces look equally prominent. One participant can move closer to the center.'],
+  wait_clear:['Visit finished','Waiting for the next foreground face. Background people can stay.'],
   locked:['Frame selected','Step out of view until the detector resets.'],
   'Fictional reveal':['On screen','The iPad should show Mara Vale. Step out of view for 10 seconds to clear.']
 };
@@ -73,7 +73,7 @@ async function update(){
       const [title,hint]=instructions[s.status]||[s.status.replaceAll('_',' '),''];
       el('phase').textContent=title;
       const why=s.status==='wait_clear'?reasons[s.reason]:'';
-      const progress=s.empty>0?' Empty for '+s.empty.toFixed(1)+' of 10 seconds.':'';
+      const progress=s.empty>0?' Foreground face absent for '+s.empty.toFixed(1)+' s.':'';
       el('help').textContent=(why?why+' ':'')+hint+progress;
       el('resolution').textContent=s.size?s.size+'  /  '+fps+' fps':'Waiting for video';
       const paint=s.painted!=null?' · Last name displayed in '+s.painted+' ms':'';
