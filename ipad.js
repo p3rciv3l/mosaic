@@ -6,7 +6,9 @@ const windowControls=$('#window-controls'), resume=$('#resume');
 const params=new URLSearchParams(location.search);
 const legacyPreview=params.get('preview')==='1';
 const progress=$('#progress');
+const linkTimeout=30000;
 const stages={
+  stalled:'Waiting for video or Wi-Fi to recover',
   opening:'Starting camera',position:'Ready for the next person',steady:'Hold steady',
   face_camera:'Face the camera',multiple:'Move a little closer',low_resolution:'Waiting for a clearer view',
   capturing:'Checking the photo',intake:'Preparing the photo',browser:'Opening PimEyes',
@@ -26,10 +28,16 @@ function showProgress(s,d){
   const final=attempt===limit&&['poor_quality','no_match','start_timeout','picker_timeout'].includes(status);
   let label=waiting?'Next visit '+(visits+1):'Visit '+visits+' · Attempt '+attempt+' of '+limit;
   let detail=stages[status]||'Waiting for a clear view';
+  if(status==='starting'){
+    label='Getting ready';
+    detail='Tracking starts in '+d.remaining+' s';
+  }
+  if(status==='stalled')label='Connection paused';
   if(waiting&&visits)label='Visit '+visits+' cleared · Next visit '+(visits+1);
   if(retrying){
     label='Visit '+visits+' · Retry '+attempt+' of '+(limit-1);
-    detail=(stages[retryReason]||'Try again')+' · '+(status==='retrying'?'Retrying shortly':'Hold steady for a new photo');
+    const retry=d.remaining?'Retry in '+d.remaining+' s':'Hold steady for a new photo';
+    detail=(stages[retryReason]||'Try again')+' · '+retry;
   }
   if(final)detail+=' · Leave the frame for '+clearAfter+' s to reset';
   if(d.tracking==='body')label+=' · Body in view';
@@ -139,13 +147,13 @@ async function sendStill(s,id){
     s.capturing=false;
   }
 }
-function fail(text){
+function fail(text,reason){
   const s=current;
   current=null;
   if(s){
     clearTimeout(s.timer); clearInterval(s.pings);
     try{
-      if(s.channel?.readyState==='open')s.channel.send('{"action":"stop"}');
+      if(s.channel?.readyState==='open')s.channel.send(JSON.stringify({action:'stop',reason}));
     }catch{} // A closing or full channel must not prevent camera cleanup.
     s.stream?.getTracks().forEach(t=>t.stop());
     s.pc?.close();
@@ -188,7 +196,7 @@ async function preview(s){
   next.disabled=true; cancel.hidden=false; error.hidden=true;
   label.textContent='Opening camera…';
   const stream=await navigator.mediaDevices.getUserMedia({
-    audio:false,video:{facingMode:{ideal:'user'},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30,max:30}}
+    audio:false,video:{facingMode:{exact:'user'},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30,max:30}}
   });
   if(s!==current){stream.getTracks().forEach(t=>t.stop());return}
   s.stream=stream; video.srcObject=stream; video.hidden=false;
@@ -205,7 +213,7 @@ async function preview(s){
   if(s!==current)return;
   const pc=s.pc=new RTCPeerConnection({iceServers:[],bundlePolicy:'max-bundle'});
   const track=stream.getVideoTracks()[0];
-  track.onended=()=>{if(current===s)fail('Camera stopped. Scan the latest code to reconnect.')};
+  track.onended=()=>{if(current===s)fail('Camera stopped. Scan the latest code to reconnect.','camera')};
   const {width,height}=track.getSettings();
   const scale=Math.max(1,Math.max(width||0,height||0)/1280);
   pc.addTransceiver(track,{direction:'sendonly',streams:[stream],sendEncodings:[{scaleResolutionDownBy:scale}]});
@@ -213,14 +221,14 @@ async function preview(s){
   pc.onconnectionstatechange=()=>{
     if(current===s && ['failed','closed'].includes(pc.connectionState))fail('Connection lost. Scan the new code on the Mac.');
   };
-  ch.onclose=()=>{if(current===s)fail('The Mac disconnected. Scan its new code to reconnect.')};
+  ch.onclose=()=>{if(current===s)fail('The video link closed. Check the Mac for details and scan its new QR code.')};
   ch.onopen=()=>{
     if(current!==s)return;
     ch.send('{"action":"ping"}');
     s.last=Date.now();
     s.pings=setInterval(()=>{
       if(current!==s)return;
-      if(Date.now()-s.last>4200)return fail('Video or display stalled. Scan the new code on the Mac.');
+      if(Date.now()-s.last>=linkTimeout)return fail('No update from the Mac for 30 seconds. Scan its new QR code.','timeout');
       if(ch.readyState==='open')ch.send('{"action":"ping"}');
     },900);
   };
@@ -336,7 +344,7 @@ function connect(s){
   s.startRequested=!!s.requested;
   s.popup=window.open(s.origin+'/pair#'+s.payload,'mosaic-pair','popup,width=440,height=300');
   if(!s.popup)return fail('Allow pop-ups for this page in Safari, then try again.');
-  s.timer=setTimeout(()=>{if(current===s)fail('Cannot reach the Mac. Check local network access and Wi-Fi, then scan its latest code.')},25000);
+  s.timer=setTimeout(()=>{if(current===s)fail('Cannot reach the Mac. Check local network access and Wi-Fi, then scan its latest code.')},linkTimeout);
 }
 window.addEventListener('message',async e=>{
   const s=current;
@@ -354,7 +362,7 @@ function prepareCamera(){
   preview(s).catch(e=>{
     if(current!==s)return;
     if(e.name==='NotAllowedError')fail('Allow camera access in Safari and try again.');
-    else if(e.name==='NotFoundError')fail('No camera found. Open this link on the iPad.');
+    else if(e.name==='NotFoundError'||e.name==='OverconstrainedError')fail('No front camera found. Open this link on the iPad.');
     else fail(e.message||'Could not start video. Please try again.');
   });
 }
@@ -366,9 +374,9 @@ $('form').onsubmit=e=>{
   if(!current)prepareCamera();
 };
 cancel.onclick=$('#disconnect').onclick=()=>fail('');
-addEventListener('pagehide',()=>fail(''));
+addEventListener('pagehide',()=>fail('','page'));
 document.addEventListener('visibilitychange',()=>{
-  if(current?.active && document.hidden)fail('Camera paused. Scan the latest code on the Mac to resume.');
+  if(current?.active && document.hidden)fail('Camera paused. Scan the latest code on the Mac to resume.','hidden');
   if(current?.pendingStart)startWhenVisible(current);
 });
 // Only an explicit scan with a complete code and known mode opens a preview.

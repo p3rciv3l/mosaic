@@ -22,6 +22,7 @@ import time
 from mirror_capture import DEFAULT_MODEL, FACE_MODEL
 from mirror_desktop import DesktopTest
 from mirror_download import download, wait_for_pdf
+from mirror_foreground import RETRY_DELAY
 from mirror_live import current_capture, follow, select_burst
 from mirror_presence import Config
 from mirror_prompt import confirm
@@ -33,7 +34,10 @@ from reveal_sources import MAX_REPORT, Page, read_report, space, warm_reader
 STATIC = Path(__file__).resolve().with_name('static')
 NAME_TARGET_MS = 45_000
 MAX_ATTEMPTS = 4
-RETRY_DELAY = 2
+
+
+def retry_remaining(run, now):
+    return max(0, run.started + run.timings['retryQueued'] + RETRY_DELAY - now)
 
 
 def background(fn, *args):
@@ -166,9 +170,11 @@ class Installation:
                     if progress != self.last_progress:
                         print(f'Self-test {progress[0]}  name ready={progress[1]}  lines={progress[2]}', flush=True)
                         self.last_progress = progress
+                wireless_timeout = getattr(self.args.source, 'disconnect_timeout', None)
+                display_stale = now - self.last_display >= (wireless_timeout or 5)
                 if self.camera_stop:
-                    limit = {'preparing': 160, 'opening': 20}.get(self.camera_phase, 3)
-                    if now - self.last_display > 5 or now - self.last_frame > limit:
+                    limit = wireless_timeout or {'preparing': 160, 'opening': 20}.get(self.camera_phase, 3)
+                    if display_stale or now - self.last_frame > limit:
                         self.close_camera('camera_error' if now - self.last_frame > limit else None)
                         continue
                 run = self.current
@@ -182,11 +188,11 @@ class Installation:
                 external = self.args.presence_file
                 stale = (external and current_capture(external) != run.capture_id)
                 if (stale or (self.args.minutes is not None and run.elapsed() >= self.args.minutes * 60)
-                        or now - self.last_display > 5):
+                        or display_stale):
                     self.end(run)
                     continue
                 if run.phase == 'retrying':
-                    if run.elapsed() >= run.timings['retryQueued'] + RETRY_DELAY:
+                    if not retry_remaining(run, now):
                         self.args.retry.set()
                 elif run.phase in ('complete', 'no_match', 'blocked'):
                     if self.finished_at is None:
@@ -467,9 +473,10 @@ class Installation:
             if self.attempt >= MAX_ATTEMPTS:
                 run.status(outcome)
                 return
-            run.timings['retryQueued'] = run.elapsed()
+            # elapsed() rounds to hundredths, which can release a retake early.
+            run.timings['retryQueued'] = time.monotonic() - run.started
             run.status('retrying', outcome)
-            print(f'Attempt {self.attempt} ended ({outcome}). Waiting for a new steady photo.', flush=True)
+            print(f'Attempt {self.attempt} ended ({outcome}). Waiting {RETRY_DELAY} s before a new photo.', flush=True)
 
     def fail(self, run, exc):
         if not run.cancel.is_set():

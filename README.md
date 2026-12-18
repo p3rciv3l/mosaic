@@ -12,26 +12,30 @@ regular Chrome if prompted. Get verbal consent before anyone enters view.
 Scan the QR on the iPad, allow camera access if asked, then tap **Start live**.
 The preview stays on the iPad until that tap. Mosaic connects and requests
 full screen. If Safari shows **Full screen**, tap it to hide the controls.
-Live searches can already run while the toolbar is visible. Each visit can
-send up to four fresh photos to PimEyes.
+Once the iPad display is ready, Mosaic waits 10 seconds before looking for
+a steady face. Setup frames are discarded. Tracking works with the toolbar
+visible. Each visit can send up to four fresh photos to PimEyes.
 
 Keep Terminal open. It shows pairing, video health, visit and attempt numbers,
 search and PDF timings, research activity, display confirmations and departure.
 A verified report starts source checks. A supported name starts up to eight
 parallel research workers automatically. No match means there is no report
-to research. Closing the iPad tab or pressing Ctrl+C ends the live session.
+to research. Closing the iPad tab ends that visit. Leave the Mac running
+and scan its new QR code to reconnect with the same Chrome attachment.
+Use Ctrl+C in the original Terminal or `mosaic stop` to end the session.
 
 | Command | Use |
 | --- | --- |
 | `mosaic` | Live installation with the camera preview and test messages hidden |
-| `mosaic --preview` | Same live pipeline with the iPad camera and test overlay visible |
+| `mosaic preview` | Same live pipeline with the mirrored front camera, countdowns and status visible on the iPad |
 | `mosaic --rehearse` | Local rehearsal with fictional results |
 | `mosaic status` | Check the current session from another Terminal window |
 | `mosaic stop` | Disconnect the iPad and stop the current receiver |
 | `mosaic check` | Check setup and test the research scheduler locally without uploading a photo |
 
 Running the same command again opens the current dashboard and follows its
-progress. Stop the receiver before changing modes.
+progress. Stop the receiver before changing modes. The alias `mosaic --preview`
+also works.
 
 | Mac launcher | What happens after full screen starts |
 | --- | --- |
@@ -81,7 +85,7 @@ The software cannot check consent or distinguish namesakes.
    frame through photo selection, search start, results and report verification.
 3. Tap **Start live** on the iPad. For manual codes, tap **Start camera**,
    **Connect**, then **Start live · full screen**. Either path arms the whole
-   session. Keep the setup operator out of view. There is no
+   session after a single 10-second countdown. There is no
    per-person button. Every fresh steady foreground arrival can start a real
    search and consume account capacity.
 4. The participant faces the iPad and stays through the reveal. Background people
@@ -95,16 +99,22 @@ The software cannot check consent or distinguish namesakes.
    seconds. Tracking uses geometry and can confuse people who trade places or
    overlap. A blocked request is never replayed within the same visit.
 5. When PimEyes reports no match or rejects a blurry photo, Mosaic waits
-   two seconds and selects a fresh photo of the same tracked visitor. It also
+   five seconds before looking for a fresh steady photo of the same visitor. It also
    retries if the picker never opens or the search button never becomes ready.
    It stops after four total attempts, on departure, or when a submission is
    uncertain. Verification, new terms, sign-in and report errors stop the run.
    The Mac shows each attempt. In preview mode the iPad also shows the reason,
    a 10-second walk-away countdown, and the start of the next visit.
-6. Leaving full screen keeps the mirror and searches active. Tap **Full screen**
-   or **Disconnect**. You can also close the iPad tab or press
-   Control-C in Terminal to end the session. Restart
-   the launcher for a new live pairing. Keep Chrome debugging enabled.
+6. Leaving full screen keeps the mirror active. Keep Safari in the foreground.
+   A stalled feed or missed check-ins pause new captures. Mosaic allows up to
+   30 seconds for either to recover while the channel stays open. Closing the
+   tab, switching apps, tapping **Disconnect** or losing the connection ends
+   that pairing. The Mac shows the reason and a fresh QR code.
+7. Leave Terminal and regular Chrome open with debugging enabled. Reconnecting
+   the iPad keeps the approved Chrome connection and in-memory findings.
+   A fresh supported full-name match can restore findings, logged as `CACHE`.
+   Namesakes can share results. Stopping Mosaic clears session memory.
+   Restarting Mosaic or Chrome can require another approval.
 
 ## Set up the Mac
 

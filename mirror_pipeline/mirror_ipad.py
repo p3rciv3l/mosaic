@@ -7,6 +7,7 @@ from contextlib import suppress
 import hashlib
 import ipaddress
 import json
+import math
 from pathlib import Path
 import secrets
 import socket
@@ -21,11 +22,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import qrcode
 from qrcode.image.svg import SvgPathImage
 
-from mirror_reveal import MAX_ATTEMPTS, Installation, background, settings, warm_reader
+from mirror_reveal import MAX_ATTEMPTS, Installation, background, retry_remaining, settings, warm_reader
 from reveal_codex import JobError
 from mirror_terminal import Console, log
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=9'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=10'
+START_DELAY = 10
+LINK_TIMEOUT = 30
 PORT = 8879
 STATIC = Path(__file__).resolve().with_name('static')
 PAIR_TTL = 15 * 60
@@ -54,6 +57,11 @@ def check_setup():
     log('CHECK', f'Testing visits, PDF parsing and {args.workers}-worker research with local fixtures.')
     checks = unittest.defaultTestLoader.loadTestsFromNames([
         'test_terminal',
+        'test_ipad.PeerTests.test_live_start_waits_ten_seconds_discards_setup_video_and_keeps_pinging',
+        'test_ipad.PeerTests.test_wifi_gaps_pause_then_recover_or_timeout_at_thirty_seconds',
+        'test_ipad.PeerTests.test_retry_waits_at_least_five_seconds_after_confirmed_failure',
+        'test_ipad.PeerTests.test_ipad_reconnect_keeps_one_chrome_attachment_and_requires_a_fresh_match',
+        'test_return_visits',
         'test_ipad.PeerTests.test_prearranged_session_needs_live_entry_and_one_fresh_selection_per_visit',
         'test_research_latency.ReportTests.test_luna_gets_source_text_and_only_the_matched_credit_without_web_search',
         'test_research_latency.SchedulingTests.test_one_good_source_launches_eight_and_a_line_arrives_before_the_rest',
@@ -102,11 +110,14 @@ def unseal(code, text, kind):
 class WirelessFrames:
     """One slot between the asynchronous decoder and the blocking detector."""
 
+    disconnect_timeout = LINK_TIMEOUT
+
     def __init__(self):
         self.origin = time.monotonic()
         self.condition = threading.Condition()
         self.slot = None
         self.closed = False
+        self.paused = False
         self.received = self.overwritten = 0
         self.size = ''
 
@@ -120,7 +131,7 @@ class WirelessFrames:
             self.slot = time.monotonic() - self.origin, frame
             self.condition.notify()
 
-    def read(self, timeout=3):
+    def read(self, timeout=LINK_TIMEOUT):
         with self.condition:
             self.condition.wait_for(lambda: self.closed or self.slot is not None, timeout)
             if self.closed or self.slot is None:
@@ -136,7 +147,7 @@ class WirelessFrames:
 
 
 class WirelessVisit:
-    """One peer, camera, display owner and visit history per pairing."""
+    """One peer, camera and display owner per pairing."""
 
     def __init__(self, diagnostic=False, live_app=None, preview=False):
         self.preview = preview
@@ -156,6 +167,9 @@ class WirelessVisit:
         self.painted = None
         self.last_visit = None
         self.ready = False
+        self.start_at = 0
+        self.remaining = self.restored = 0
+        self.disconnect_reason = ''
         self.submissions = 0
         self.last_outcome = ''
         self.display = secrets.token_hex(16)
@@ -173,14 +187,19 @@ class WirelessVisit:
         @self.peer.on('connectionstatechange')
         def state():
             if self.peer.connectionState in ('failed', 'closed'):
-                self.done.set()
+                self.disconnect(f'WebRTC connection {self.peer.connectionState}.')
+
+    def disconnect(self, reason):
+        if not self.done.is_set():
+            self.disconnect_reason = reason
+            self.done.set()
 
     def monitor(self, reason, empty, count, tracking=None):
         self.progress = dict(reason=reason, empty=round(empty, 1), visible=count, tracking=tracking)
 
     def on_track(self, track):
         if track.kind != 'video' or self.video is not None:
-            self.done.set()
+            self.disconnect('Unexpected media track.')
             return
         self.video = asyncio.create_task(self.receive(track))
 
@@ -189,22 +208,23 @@ class WirelessVisit:
             while not self.done.is_set():
                 frame = await track.recv()
                 if frame.width * frame.height > 1920 * 1080:
+                    self.disconnect('Video exceeded the 1080p limit.')
                     break
                 self.frames.push(frame.to_ndarray(format='bgr24'))
         except MediaStreamError:
-            pass
+            self.disconnect('iPad video track ended.')
         except Exception as exc:
             # Do not re-raise a failed decoder task during peer cleanup.
-            log('VIDEO', f'Video stream failed ({type(exc).__name__}). Disconnecting the iPad.')
+            self.disconnect(f'Video decoder failed ({type(exc).__name__}).')
         finally:
-            self.done.set()
+            self.disconnect('Video reader stopped.')
 
     def on_channel(self, channel):
         if channel.label != 'mosaic' or self.channel is not None:
-            self.done.set()
+            self.disconnect('Unexpected data channel.')
             return
         self.channel = channel
-        channel.on('close', self.done.set)
+        channel.on('close', lambda: self.disconnect('WebRTC data channel closed.'))
         channel.on('message', self.message)
 
     async def camera_frame(self):
@@ -212,7 +232,7 @@ class WirelessVisit:
         future = asyncio.get_running_loop().create_future()
         self.pending = (nonce.encode(), bytearray(), future)
         try:
-            if self.channel.readyState != 'open':
+            if self.done.is_set() or self.frames.paused or self.channel.readyState != 'open':
                 return None
             self.channel.send(json.dumps({'still': nonce}))
             return await asyncio.wait_for(future, 1.1)
@@ -236,6 +256,8 @@ class WirelessVisit:
         return cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
 
     def message(self, raw):
+        if self.done.is_set():
+            return
         if isinstance(raw, bytes):
             if self.pending and 17 < len(raw) <= 16017:
                 nonce, buffer, future = self.pending
@@ -257,12 +279,18 @@ class WirelessVisit:
             with self.app.lock:
                 if action == 'ping':
                     self.last_ping = self.app.last_display = time.monotonic()
-                elif action == 'ready' and data.get('mode') == (
+                elif action == 'ready' and not self.ready and data.get('mode') == (
                         'live-verbal-v2' if self.app.args.live else 'rehearsal'):
                     self.ready = True
+                    self.start_at = time.monotonic() + (START_DELAY if self.app.args.live else 0)
                     self.native = data.get('still') is True
                 elif action == 'stop':
-                    self.done.set()
+                    self.disconnect({
+                        'hidden': 'Safari moved to the background.',
+                        'camera': 'iPad camera stopped.',
+                        'timeout': 'iPad received no Mac updates for 30 s.',
+                        'page': 'iPad page closed.'
+                    }.get(data.get('reason'), 'iPad requested a stop.'))
                 elif action == 'painted':
                     self.app.painted(data, self.display)
                 elif action == 'leave' and not self.app.args.live:
@@ -302,6 +330,7 @@ class WirelessVisit:
     def display_view(self, run):
         """Keep transport interruptions separate from browser cancellation."""
         app = self.app
+        self.remaining = 0
         if run:
             if run.id != self.last_visit:
                 self.last_visit = run.id
@@ -310,6 +339,8 @@ class WirelessVisit:
             # and the matching acknowledgment before research can revise it.
             with run.lock:
                 view = run.screen()
+                if run.phase == 'retrying' and not self.retry.is_set():
+                    self.remaining = math.ceil(retry_remaining(run, time.monotonic()))
                 self.timings = {k: run.timings[k] for k in OPERATOR_TIMINGS if k in run.timings}
                 self.painted = run.painted_ms
                 if run.revision:
@@ -324,6 +355,7 @@ class WirelessVisit:
         if run and self.progress.get('reason') == 'handoff':
             view = dict(phase='handoff', visit=run.id)
         view['mode'] = app.args.mode
+        self.restored = view.get('flash', 0)
         status = view.get('phase', 'Connected')
         if view.get('name'):
             if self.painted is None:
@@ -356,55 +388,81 @@ class WirelessVisit:
     def diagnostics(self):
         return dict(status=self.status, attempt=self.app.attempt, limit=MAX_ATTEMPTS,
                     visits=self.visit_count, retryReason=self.retry_reason,
+                    remaining=self.remaining, restored=self.restored,
                     clearAfter=self.app.args.clear_after or self.app.args.capture.leave,
                     **self.progress)
+
+    def current_view(self, now):
+        """Keep sending heartbeats throughout setup and brief interruptions."""
+        app = self.app
+        if not self.ready or now < self.start_at:
+            self.status = 'starting' if self.ready else 'paired'
+            self.remaining = math.ceil(max(0, self.start_at - now))
+            return None, dict(phase='paired', mode=app.args.mode, preview=self.preview)
+
+        with app.lock:
+            if not self.started:
+                # Discard setup video and start the detector only once per pairing.
+                with self.frames.condition:
+                    self.frames.slot = None
+                if self.native and app.args.live:
+                    app.args.snapshot = self.snapshot
+                app.displays[self.display] = self.channel
+                app.arm(app.idle(), self.display)
+                if not app.args.live:
+                    background(app.watch)
+                self.started = True
+                print(f'Connected · {self.frames.size} · {app.args.mode}', flush=True)
+            if app.camera_stop is None:
+                return None, None
+            # Blank stale output without interpreting a transport gap as departure.
+            self.frames.paused = now - self.last_ping > 2 or now - app.last_frame > 2
+            if self.frames.paused:
+                self.status, self.remaining = 'stalled', 0
+                return None, dict(phase='hidden', mode=app.args.mode)
+            run = app.current
+            if run and app.args.live:
+                self.submit(run, now)
+            view = self.display_view(run)
+            if self.status != 'wait_clear':
+                self.left = False
+            return run, view
 
     async def run(self):
         app = self.app
         self.loop = asyncio.get_running_loop()
         previous, last_diagnostics, heartbeat = None, None, 0
+        congested_at = None
         while not self.done.is_set():
             now = time.monotonic()
             ch = self.channel
-            if not self.started:
-                if now - self.created > 180 or (not self.channel and now - self.created > 25):
-                    return
-                if not (ch and ch.readyState == 'open' and self.frames.received):
-                    await asyncio.sleep(.05)
-                    continue
-                if not self.ready:
-                    if now - self.last_ping > 8:
-                        return
-                    self.status = 'paired'
-                    if now >= heartbeat:
-                        ch.send(json.dumps(dict(phase='paired', mode=app.args.mode, preview=self.preview)))
-                        heartbeat = now + 1
-                    await asyncio.sleep(.05)
-                    continue
-                # Keep setup and preview frames out of the selection window.
-                with self.frames.condition:
-                    self.frames.slot = None
-                self.last_ping = now
-                with app.lock:
-                    if self.native and app.args.live:
-                        app.args.snapshot = self.snapshot
-                    app.displays[self.display] = ch
-                    app.arm(app.idle(), self.display)
-                background(app.watch)
-                self.started = True
-                print(f'Connected · {self.frames.size} · {app.args.mode}', flush=True)
-            if now - self.last_ping > 4 or ch.readyState != 'open' or ch.bufferedAmount > 65536:
-                return
-            with app.lock:
-                if app.camera_stop is None:
-                    return
-                run = app.current
-                if run and app.args.live:
-                    self.submit(run, now)
-                view = self.display_view(run)
-                if self.status != 'wait_clear':
-                    self.left = False
-            if self.preview and app.args.live:
+            if ch and ch.readyState in ('closing', 'closed'):
+                return self.disconnect('WebRTC data channel closed.')
+            if now - self.last_ping >= LINK_TIMEOUT:
+                return self.disconnect(f'No iPad ping for {LINK_TIMEOUT} s.')
+            if not (ch and ch.readyState == 'open' and self.frames.received):
+                if now - self.created >= LINK_TIMEOUT:
+                    return self.disconnect('Video or data channel never opened.')
+                await asyncio.sleep(.05)
+                continue
+            if not self.ready and now - self.created > 180:
+                return self.disconnect('iPad display did not start within 3 minutes.')
+            if self.started and now - app.last_frame >= LINK_TIMEOUT:
+                return self.disconnect(f'No processed video frame for {LINK_TIMEOUT} s.')
+            if self.ready and ch.bufferedAmount > 65536:
+                if congested_at is None:
+                    congested_at = now
+                if now - congested_at >= LINK_TIMEOUT:
+                    return self.disconnect(f'Display channel backed up for {LINK_TIMEOUT} s.')
+                self.frames.paused = True
+                self.status = 'stalled'
+                await asyncio.sleep(.05)
+                continue
+            congested_at = None
+            run, view = self.current_view(now)
+            if view is None:
+                return self.disconnect('Camera processing stopped. Check the video log.')
+            if self.ready and self.preview and app.args.live:
                 info = self.diagnostics()
                 if info != last_diagnostics:
                     ch.send(json.dumps({'diagnostics': info}))
@@ -416,10 +474,30 @@ class WirelessVisit:
                 previous, heartbeat = view, now + 1
             await asyncio.sleep(.025)
 
-    async def close(self):
+    def detach(self):
+        """Disarm this peer without ending the Mac's Chrome session or history."""
+        app = self.app
+        with app.lock:
+            app.close_camera()
+            if app.current:
+                app.end(app.current)
+            app.owner = app.camera_phase = None
+            app.attempt = 1
+            self.retry.clear()
+            self.frames.close()
+        # Wait for the old reader to exit before replacing its callbacks.
+        # The visit is cancelled and the browser lock serializes any cleanup
+        # still in progress with the next visit's first browser action.
+        with app.camera_lock:
+            app.args.source = 'ipad'
+            app.args.snapshot = app.args.monitor = app.args.retry = None
+
+    async def close(self, *, keep_session=False):
         self.done.set()
+        if self.pending and not self.pending[2].done():
+            self.pending[2].set_result(None)
         try:
-            await asyncio.to_thread(self.app.close)
+            await asyncio.to_thread(self.detach if keep_session else self.app.close)
         finally:
             self.frames.close()
             self.app.displays.clear()
@@ -440,6 +518,7 @@ class Station:
         self.site = f'{SITE}&mode={mode}' + ('&preview=1' if preview else '')
         self.diagnostic = diagnostic
         self.live_app = live_app
+        self.last_disconnect = ''
         self.finished = asyncio.Event()
         self.visit = self.task = None
         self.rotate()
@@ -469,6 +548,7 @@ class Station:
         try:
             answer = await asyncio.wait_for(visit.answer(offer), 12)
         except BaseException:
+            visit.disconnect('WebRTC pairing failed.')
             await self.finish(visit)
             raise
         self.task = asyncio.create_task(self.serve(visit))
@@ -477,22 +557,31 @@ class Station:
     async def serve(self, visit):
         try:
             await visit.run()
+        except Exception as exc:
+            visit.disconnect(f'Receiver error ({type(exc).__name__}).')
         finally:
             await self.finish(visit)
 
     async def finish(self, visit):
+        keep_session = bool(self.live_app and self.live_app.session and not self.finished.is_set())
         try:
-            await visit.close()
+            await visit.close(keep_session=keep_session)
+        except BaseException:
+            self.finished.set()
+            raise
         finally:
             self.visit = self.task = None
-            if self.live_app:
-                self.finished.set()
-                log('SESSION', 'Live session disconnected. Further searches disabled.')
-            else:
-                self.rotate()
-                log('SESSION', 'Disconnected. Scan the new code to reconnect.')
+        if self.live_app and self.live_app.shutdown.is_set():
+            self.finished.set()
+        if not self.finished.is_set():
+            self.rotate()
+            self.last_disconnect = visit.disconnect_reason or 'iPad disconnected.'
+            detail = ' Chrome stays attached.' if keep_session else ''
+            log('SESSION', f'{self.last_disconnect} Last stage {visit.status}.'
+                f'{detail} Scan the fresh QR to reconnect.')
 
     async def shutdown(self, app):
+        self.finished.set()
         if self.visit:
             self.visit.done.set()
         if self.task:
@@ -515,7 +604,8 @@ class Station:
             img = qrcode.make(self.site + '#' + self.code, image_factory=SvgPathImage)
             return web.Response(body=img.to_string(), content_type='image/svg+xml')
         if not self.visit:
-            return web.json_response(dict(code=self.code, stamp=self.stamp, site=self.site))
+            return web.json_response(dict(code=self.code, stamp=self.stamp, site=self.site,
+                                          disconnected=self.last_disconnect))
         return web.json_response(self.status())
 
     def status(self):
@@ -557,6 +647,9 @@ async def no_cache(request, handler):
 
 async def serve(host, diagnostic, launch, live_app=None, preview=False):
     station = Station(host, diagnostic, live_app, preview)
+    if live_app:
+        # The live installation is shared across iPad connections.
+        background(live_app.watch)
     local = web.Application(middlewares=[no_cache])
     for path in ('/', '/qr', '/status'):
         local.router.add_get(path, station.operator)
@@ -623,7 +716,8 @@ if __name__ == '__main__':
                 'Allow the connection in regular Chrome if prompted.')
             log('CHROME', 'Connecting to signed-in Chrome and checking PimEyes…')
             live.session.prepare(live.shutdown)
-            log('CHROME', 'PimEyes upload controls found. Keep the search tab open.')
+            log('CHROME', 'PimEyes ready. Keep Chrome and Terminal open. '
+                'The approved connection stays open across iPad reconnects.')
             background(warm_reader)
             log('RESEARCH', f'Up to {live.args.workers} {live.args.model} workers ready. '
                 'A verified PDF starts source checks. A supported name starts parallel discovery.')

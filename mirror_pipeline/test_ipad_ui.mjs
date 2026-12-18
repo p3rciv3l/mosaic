@@ -41,7 +41,8 @@ function shell(search='?preview=1',hash=''){
     window:{addEventListener(type,fn){events[type]=fn},RTCPeerConnection,
       open(url){opened.push(url);return {close(){this.closed=true}}}},
     addEventListener(){},matchMedia:()=>({matches:false}),
-    URLSearchParams,TextEncoder,setTimeout,clearTimeout,clearInterval});
+    URLSearchParams,TextEncoder,setTimeout,clearTimeout,clearInterval,
+    setInterval(fn){events.heartbeat=fn}});
   const run=code=>runInContext(code,vm);
   run(script);
   return {run,node,mediaDevices,document,events,classes,sent,opened,requests,location};
@@ -50,10 +51,11 @@ function shell(search='?preview=1',hash=''){
 const qr='#'+'A'.repeat(24);
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 async function scan(mode){
-  const ui=shell('?v=9&mode='+mode,qr);
+  const ui=shell('?v=10&mode='+mode,qr);
   const {run,node,requests,opened,location}=ui;
   assert.equal(requests.length,1);
   assert.equal(requests[0].audio,false);
+  assert.equal(requests[0].video.facingMode.exact,'user');
   assert.equal(location.hash,'');
   for(let i=0;node('#next').disabled&&i<100;i++)await new Promise(resolve=>setTimeout(resolve,2));
   assert.equal(node('#next').disabled,false);
@@ -137,6 +139,10 @@ test('pairing waits for Safari to return and fullscreen can be resumed without a
 test('test overlay follows three retries, departure, return, clear and next arrival',()=>{
   const {run,node}=shell();
   run('current={active:true, live:true, preview:true}');
+  run('showProgress(current,{status:"starting",remaining:10})');
+  assert.match(node('#stage').textContent,/Tracking starts in 10 s/);
+  run('showProgress(current,{status:"retrying",remaining:5,retryReason:"no_match",visits:1,attempt:1,limit:4})');
+  assert.match(node('#stage').textContent,/No match · Retry in 5 s/);
   function show(status,attempt=1,empty=0,visits=1){
     const data={status,attempt,limit:4,visits,empty,clearAfter:10,retryReason:'no_match'};
     run('showProgress(current,'+JSON.stringify(data)+')');
@@ -156,9 +162,30 @@ test('test overlay follows three retries, departure, return, clear and next arri
 test('installation mode ignores preview updates even when a search fails',()=>{
   const {run,node}=shell('');
   node('#progress').hidden=true;
+  run('showProgress({active:true,live:true,preview:false},{status:"starting",remaining:10})');
   run('showProgress({active:true,live:true},{status:"no_match",attempt:4,limit:4})');
   assert.equal(node('#progress').hidden,true);
   assert.equal(node('#stage').textContent,undefined);
+});
+
+test('iPad keeps pinging through a brief outage and times out at 30 seconds',async()=>{
+  const {run,events,sent,node}=await scan('live');
+  const s=run('current');
+  run('let now=1000; Date.now=()=>now');
+  s.channel.onopen();
+  run('now+=29999');
+  events.heartbeat();
+  assert.equal(sent.at(-1).action,'ping');
+  assert.equal(run('current'),s);
+  s.channel.onmessage({data:JSON.stringify({phase:'paired',mode:'live'})});
+  run('now+=29999');
+  events.heartbeat();
+  assert.equal(run('current'),s);
+  run('now++');
+  events.heartbeat();
+  assert.equal(run('current'),null);
+  assert.match(node('#error').textContent,/30 seconds/);
+  assert.deepEqual(sent.at(-1),{action:'stop',reason:'timeout'});
 });
 
 for(const [search,preview] of [['?preview=1',false],['',true]]){

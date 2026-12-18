@@ -7,7 +7,7 @@ export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 usage() {
   cat <<'HELP'
 mosaic             Start live visits with a silent iPad display
-mosaic --preview   Start live visits with camera and visit diagnostics on the iPad
+mosaic preview     Start live visits with front camera and diagnostics on the iPad
 mosaic --rehearse  Run the local fictional rehearsal
 mosaic check       Verify setup and the research workflow without a live search
 mosaic status      Check the current session

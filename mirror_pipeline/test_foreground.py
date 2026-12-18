@@ -36,7 +36,7 @@ class ForegroundTests(unittest.TestCase):
         self.assertEqual(primary([face],(640,360,3),live=True),(None,'low_resolution'))
         self.assertEqual(primary([face],(1280,720,3),live=True),(face,'steady'))
 
-    def stream(self, boxes, bodies=(), *, retry_at=None):
+    def stream(self, boxes, bodies=(), *, retry_at=None, snapshot=None, pause_until=0):
         stop = threading.Event()
         retry = threading.Event()
         frame = np.random.default_rng(1).integers(80, 170, (500, 500, 3), dtype=np.uint8)
@@ -44,6 +44,8 @@ class ForegroundTests(unittest.TestCase):
         frames = iter(enumerate(boxes))
         def read():
             i, faces = next(frames)
+            clock.return_value = i/30
+            reader.paused = i < pause_until
             tracker.return_value.rectangles.return_value = faces
             detector.return_value.detect.return_value = bodies(i) if callable(bodies) else list(bodies)
             if i == retry_at:
@@ -54,13 +56,21 @@ class ForegroundTests(unittest.TestCase):
         reader = SimpleNamespace(read=read, origin=0, close=lambda:None)
         args = SimpleNamespace(foreground=True, source=reader, detector=None, clear_after=10,
                                capture=Config(dwell=.24, interval=.03, shots=5, dropout=.2),
-                               fps=30, upload_count=1, retry=retry)
+                               fps=30, upload_count=1, retry=retry, snapshot=snapshot)
         log = []
         with (patch('mirror_live.FaceDetector') as tracker,
               patch('mirror_foreground.PersonDetector') as detector,
-              patch('mirror_live.time.monotonic', return_value=0, create=True)):
+              patch('mirror_live.time.monotonic', return_value=0, create=True) as clock):
             follow(args, stop, lambda *event: log.append(event))
         return log
+
+    def test_link_pause_blocks_selection_and_rejected_stills_wait_five_seconds(self):
+        import time
+        requests = []
+        self.stream([[MAIN]]*420, pause_until=60, snapshot=lambda: requests.append(time.monotonic()))
+        self.assertEqual(len(requests), 3)
+        self.assertGreaterEqual(requests[0], 2.24)
+        self.assertTrue(all(b-a >= 5 for a,b in zip(requests, requests[1:])))
 
     def test_crop_excludes_background_and_does_not_reselect_during_a_visit(self):
         events = self.stream([[MAIN, SIDE]]*15 + [[MAIN, OTHER]]*32 + [[MAIN]]*20)

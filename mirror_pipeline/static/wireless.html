@@ -24,6 +24,7 @@ code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:wh
 <header><b>Mosaic</b><small>Wireless rehearsal</small></header>
 <section id="pair" hidden>
 <div><h1>Scan with<br>your iPad</h1>
+<p id="disconnected" hidden></p>
 <p>Scan with the iPad on the same Wi-Fi. Allow camera access in Safari if asked, then tap Start.</p>
 <p>Or enter this code at <a id="site" target="_blank" rel="noreferrer">the iPad site</a></p><code></code></div>
 <img alt="Mosaic iPad pairing code">
@@ -39,6 +40,8 @@ const el=id=>document.getElementById(id);
 const instructions={
   Connecting:['Connecting','Keep Safari open. The pairing tab will close on its own.'],
   paired:['Paired','Keep Safari open. If the iPad shows a Start button, tap it to begin.'],
+  starting:['Get ready','Tracking starts after the countdown.'],
+  stalled:['Paused','Waiting up to 30 seconds for video or iPad check-ins to resume.'],
   intake:['Selected','Preparing a single photo.'],
   capturing:['Checking detail','Checking the camera-resolution crop on this Mac.'],
   poor_quality:['Photo too blurry','PimEyes rejected the last photo. No attempts remain.'],
@@ -85,6 +88,8 @@ async function update(){
     el('live').hidden=!!s.code;
     if(s.code && s.stamp!==stamp){
       stamp=s.stamp;
+      el('disconnected').hidden=!s.disconnected;
+      el('disconnected').textContent=s.disconnected||'';
       el('site').href=s.site;
       document.querySelector('code').textContent=s.code.match(/.{4}/g).join(' ');
       document.querySelector('img').src='/qr?v='+stamp;
@@ -93,7 +98,7 @@ async function update(){
       const now=performance.now();
       const fps=when?Math.round(1000*(s.count-last)/(now-when)):0;
       const [title,hint]=instructions[s.status]||[s.status.replaceAll('_',' '),''];
-      el('phase').textContent=title;
+      el('phase').textContent=s.remaining?title+' · '+s.remaining+' s':title;
       const why=s.status==='wait_clear'?reasons[s.reason]:'';
       const progress=s.empty>0?' Clearing in '+Math.max(0,s.clearAfter-s.empty).toFixed(1)+' s.':'';
       const cause=s.retryReason?instructions[s.retryReason][0]+'. ':'';

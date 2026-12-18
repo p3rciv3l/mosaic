@@ -9,6 +9,8 @@ import time
 from mirror_capture import PersonDetector, jpeg
 from mirror_presence import Person, PresenceGate
 
+RETRY_DELAY = 5
+
 
 @dataclass(frozen=True)
 class Face(Person):
@@ -192,6 +194,11 @@ def _track(args, stop, update, tracker, bodies):
             last = now
             if retry is None or not retry.is_set():
                 continue
+        if getattr(reader, 'paused', False):
+            samples.clear()
+            gate.reset()
+            update('position')
+            continue
         if now < next_still:
             update('low_resolution')
             continue
@@ -231,10 +238,11 @@ def _track(args, stop, update, tracker, bodies):
             continue
         if snapshot:
             update('capturing')
+            requested = time.monotonic()
             native = camera_crop(tracker, snapshot(), target)
             if native is None or time.monotonic()-now > 1.4:
                 del native
-                next_still = time.monotonic()+.4
+                next_still = requested + RETRY_DELAY
                 samples.clear()
                 gate.reset()
                 update('low_resolution')

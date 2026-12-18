@@ -114,6 +114,103 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(paired['phase'], 'paired')
             self.assertIs(paired.get('preview'), preview)
 
+    async def test_live_start_waits_ten_seconds_discards_setup_video_and_keeps_pinging(self):
+        for preview in (True, False):
+            receiver = self.receiver()
+            app = receiver.app
+            app.args.live, app.args.mode = True, 'live'
+            receiver.preview = preview
+            ch = receiver.channel = Mock(readyState='open', bufferedAmount=0)
+            start = receiver.created + 179
+            frame = np.zeros((20, 20, 3), dtype=np.uint8)
+            ticks = iter([*range(1, 10), 9.999, 10])
+            async def step(_):
+                if receiver.started:
+                    self.assertEqual(clock.monotonic(), start+10)
+                    self.assertIsNone(receiver.frames.slot)
+                    receiver.done.set()
+                    return
+                self.assertIsNone(app.camera_stop)
+                clock.monotonic.return_value = start + next(ticks)
+                receiver.frames.push(frame)
+                receiver.message('{"action":"ping"}')
+                receiver.message('{"action":"ready","mode":"live-verbal-v2"}')
+            with (patch('mirror_ipad.time') as clock, patch('mirror_ipad.asyncio.sleep', step),
+                  patch('mirror_reveal.background') as launch):
+                clock.monotonic.return_value = start
+                receiver.frames.push(frame)
+                receiver.message('{"action":"ping"}')
+                receiver.message('{"action":"ready","mode":"live-verbal-v2"}')
+                await receiver.run()
+            self.assertTrue(receiver.started)
+            launch.assert_called_once()
+            messages = [json.loads(call.args[0]) for call in ch.send.call_args_list]
+            self.assertGreaterEqual(sum(m.get('phase') == 'paired' for m in messages), 10)
+            waits = [m['diagnostics']['remaining'] for m in messages if
+                     m.get('diagnostics', {}).get('status') == 'starting']
+            self.assertEqual(waits, list(range(10, 0, -1)) if preview else [])
+
+    async def test_disconnect_during_countdown_cancels_start(self):
+        receiver = self.receiver()
+        receiver.app.args.live = True
+        receiver.channel = Mock(readyState='open', bufferedAmount=0)
+        receiver.channel.send.side_effect = lambda _: receiver.message('{"action":"stop"}')
+        receiver.frames.push(np.zeros((20, 20, 3), dtype=np.uint8))
+        receiver.message('{"action":"ready","mode":"live-verbal-v2"}')
+        with patch('mirror_reveal.background') as launch:
+            await receiver.run()
+            launch.assert_not_called()
+        self.assertFalse(receiver.started)
+
+    async def test_wifi_gaps_pause_then_recover_or_timeout_at_thirty_seconds(self):
+        for cause in ('video','ping'):
+            receiver = self.receiver()
+            app = receiver.app
+            receiver.ready = receiver.started = True
+            receiver.channel = Mock(readyState='open', bufferedAmount=0)
+            receiver.frames.push(np.zeros((20, 20, 3), dtype=np.uint8))
+            app.camera_stop = threading.Event()
+            start = receiver.created
+            def gap(seconds):
+                receiver.last_ping = app.last_display = start - (seconds if cause == 'ping' else 0)
+                app.last_frame = start - (seconds if cause == 'video' else 0)
+            stages = []
+            pauses = iter([0, 30])
+            async def step(_):
+                stages.append(receiver.status)
+                gap(next(pauses))
+            gap(29.99)
+            app.camera_phase = 'position'
+            with patch('mirror_reveal.time') as watch_clock, patch.object(app.shutdown, 'wait', side_effect=[False, True]):
+                watch_clock.monotonic.return_value = start
+                app.watch()
+                self.assertIsNotNone(app.camera_stop)
+            with patch('mirror_ipad.time') as clock, patch('mirror_ipad.asyncio.sleep', step):
+                clock.monotonic.return_value = start
+                await receiver.run()
+            self.assertEqual(stages, ['stalled', 'position'])
+            self.assertIn('30', receiver.disconnect_reason)
+            self.assertIn(cause, receiver.disconnect_reason.lower())
+
+    async def test_retry_waits_at_least_five_seconds_after_confirmed_failure(self):
+        receiver = self.receiver()
+        app = receiver.app
+        app.args.live = True
+        run = Visit()
+        app.activate(run, receiver.display)
+        run.started = 100
+        run.timings['searchStarted'] = 1
+        with patch('mirror_reveal.time') as clock, patch('mirror_ipad.time', clock):
+            clock.monotonic.return_value = 103.004
+            app.finish_attempt(run, 'no_match')
+            receiver.display_view(run)
+            self.assertEqual(receiver.diagnostics()['remaining'], 5)
+            for now, ready in [(108.003, False), (108.004, True)]:
+                app.last_display = clock.monotonic.return_value = now
+                with patch.object(app.shutdown, 'wait', side_effect=[False, True]):
+                    app.watch()
+                self.assertEqual(receiver.retry.is_set(), ready)
+
     async def test_failed_session_cleanup_still_disconnects_the_ipad(self):
         receiver = self.receiver()
         station = Station('192.168.1.20', live_app=receiver.app)
@@ -125,6 +222,63 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(station.visit)
         self.assertTrue(receiver.frames.closed)
         self.assertEqual(receiver.peer.connectionState, 'closed')
+
+    async def test_ipad_reconnect_keeps_one_chrome_attachment_and_requires_a_fresh_match(self):
+        from test_return_visits import credit, finding, LINE
+        with (tempfile.TemporaryDirectory() as folder, patch('mirror_reveal.FACE_MODEL', Path(__file__)),
+              patch('mirror_playwright.SessionBrowser') as browser):
+            app = Installation(settings(['--source', 'ipad', '--live', '--playwright',
+                                         '--downloads', folder, '--detector', __file__]))
+            self.addCleanup(app.close)
+            app.session.prepare(app.shutdown)
+            station = Station('192.168.1.20', live_app=app)
+            first = station.visit = WirelessVisit(live_app=app)
+            old_code = station.code
+            app.camera_stop = threading.Event()
+            app.displays[first.display] = object()
+            app.args.snapshot = first.snapshot
+            app.attempt = 3
+            run = Visit(history=app.history)
+            run.consent = dict(search=True, publicReveal=True)
+            app.activate(run, first.display)
+            credit(run)
+            finding(run, LINE)
+            run.sent([LINE])
+            await station.finish(first)
+            self.assertTrue(run.cancel.is_set())
+            self.assertIsNone(app.current)
+            self.assertFalse(app.displays)
+            self.assertIsNone(app.owner)
+            self.assertTrue(first.frames.closed)
+            self.assertFalse(app.shutdown.is_set())
+            self.assertFalse(station.finished.is_set())
+            self.assertNotEqual(station.code, old_code)
+            self.assertIsNone(getattr(app.args, 'snapshot', None))
+            app.session.close.assert_not_called()
+            second = station.visit = WirelessVisit(live_app=app)
+            self.assertFalse(second.ready or second.started or second.retry.is_set())
+            self.assertEqual(app.attempt, 1)
+            first.message('{"action":"ready","mode":"live-verbal-v2"}')
+            self.assertFalse(first.ready or second.ready)
+            app.camera_stop = threading.Event()
+            app.displays[second.display] = object()
+            new = Visit(history=app.history)
+            new.consent = dict(search=True, publicReveal=True)
+            app.activate(new, second.display)
+            self.assertNotIn('name', second.display_view(new))
+            credit(new)
+            self.assertEqual(second.display_view(new)['facts'], [LINE])
+            self.assertEqual(second.display_view(new)['flash'], 1)
+            self.assertEqual(station.status()['restored'], 1)
+            await station.finish(second)
+            browser.assert_called_once()
+            app.session.prepare.assert_called_once()
+            app.session.close.assert_not_called()
+            await station.shutdown(None)
+            app.close()
+            self.assertTrue(app.shutdown.is_set())
+            self.assertFalse(app.history.saved)
+            app.session.close.assert_called_once()
 
     async def test_search_timeout_and_stage_times_stay_visible_until_next_arrival(self):
         receiver = self.receiver()

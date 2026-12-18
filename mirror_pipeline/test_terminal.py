@@ -8,6 +8,23 @@ from mirror_terminal import Console
 
 
 class TerminalTests(unittest.TestCase):
+    def test_reconnection_resets_visit_counter_and_logs_anonymous_cache_hits_once(self):
+        output = StringIO()
+        console = Console()
+        view = dict(visits=1, attempt=1, limit=4, status='revealed', restored=2,
+                    name='Private Name', facts=['Private quote'])
+        with redirect_stdout(output):
+            for _ in range(2):
+                console.update(dict(status='starting', remaining=10), 0)
+                console.update(view, 1)
+                console.update(view, 2)
+                console.update({}, 3)
+        text = output.getvalue()
+        self.assertEqual(text.count('Tracking starts in 10 s'), 2)
+        self.assertEqual(text.count('attempt 1 of 4'), 2)
+        self.assertEqual(text.count('Restored 2'), 2)
+        self.assertNotIn('Private', text)
+
     def test_counts_retries_workers_and_departure_without_private_data(self):
         output = StringIO()
         console = Console()

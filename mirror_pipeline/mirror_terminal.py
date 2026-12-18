@@ -9,6 +9,8 @@ STAGES = {
     'waiting': 'Scan the QR in Safari on the iPad.',
     'Connecting': 'Pairing the iPad over Wi-Fi.',
     'paired': 'Video connected. Waiting for the iPad display to start.',
+    'starting': 'Setup countdown. Photo selection is paused.',
+    'stalled': 'Waiting for video or iPad check-ins to resume. Timeout after 30 s.',
     'opening': 'Loading face and body trackers.',
     'position': 'Ready for the next visitor.',
     'face_camera': 'Waiting for a clear, front-facing view.',
@@ -27,7 +29,7 @@ STAGES = {
     'research': 'Checking public sources and supporting evidence.',
     'sending': 'Sending the result. Waiting for the iPad to confirm display.',
     'revealed': 'iPad confirmed the name is on screen.',
-    'retrying': 'Retry scheduled in 2 seconds.',
+    'retrying': 'Waiting before a fresh photo.',
     'recapturing': 'Waiting for a new steady photo of the same visitor.',
     'no_match': 'No usable match.',
     'poor_quality': 'Photo rejected for quality.',
@@ -64,6 +66,7 @@ class Console:
         self.stage = self.visit = self.research = None
         self.last_video = self.last_hint = None
         self.last_count = self.countdown = 0
+        self.remaining = self.restored = 0
         self.reported = set()
 
     def update(self, state, now):
@@ -71,12 +74,18 @@ class Console:
         timings = state.get('timings', {})
         if stage == 'searching' and 'resultsVisible' in timings:
             stage = 'results'
+        if stage == 'waiting' and self.stage != stage:
+            self.visit = self.last_hint = None
+            self.restored = self.countdown = 0
+            if state.get('disconnected'):
+                log('SESSION', state['disconnected'])
         visit = state.get('visits', 0)
         attempt = state.get('attempt', 1)
         key = (visit, attempt)
         if visit and key != self.visit and stage not in GUIDANCE:
             self.visit = key
             self.research = self.stage = None
+            self.restored = 0
             self.reported.clear()
             log('VISIT', f'{visit}  ·  attempt {attempt} of {state["limit"]}')
         # Very short stages may finish between polls. Keep their elapsed times
@@ -97,6 +106,16 @@ class Console:
             if stage == 'revealed' and state.get('painted') is not None:
                 detail += f' +{state["painted"]/1000:.2f} s from the steady frame.'
             log('STAGE', (cause + ' ' + detail).strip())
+
+        remaining = state.get('remaining', 0)
+        if remaining and remaining != self.remaining:
+            label = 'Tracking starts' if stage == 'starting' else 'Next photo eligible'
+            log('COUNTDOWN', f'{label} in {remaining} s.')
+        self.remaining = remaining
+        restored = state.get('restored', 0)
+        if restored and restored != self.restored:
+            log('CACHE', f'Restored {restored} saved finding(s) after a fresh name match.')
+            self.restored = restored
 
         empty = int(state.get('empty', 0))
         tracking = state.get('tracking')
