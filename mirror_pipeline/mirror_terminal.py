@@ -8,7 +8,7 @@ from urllib.request import urlopen
 STAGES = {
     'waiting': 'Scan the QR in Safari on the iPad.',
     'Connecting': 'Pairing the iPad over Wi-Fi.',
-    'paired': 'Video connected. Tap full screen on the iPad to start.',
+    'paired': 'Video connected. Waiting for the iPad display to start.',
     'opening': 'Loading face and body trackers.',
     'position': 'Ready for the next visitor.',
     'face_camera': 'Waiting for a clear, front-facing view.',

@@ -3,10 +3,11 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createContext, runInContext} from 'node:vm';
+import {webcrypto} from 'node:crypto';
 
 const script=readFileSync(new URL('../ipad.js',import.meta.url),'utf8');
 
-function shell(search='?preview=1'){
+function shell(search='?preview=1',hash=''){
   const nodes=new Map(), events={}, classes=new Set();
   function node(key){
     if(!nodes.has(key))nodes.set(key,{
@@ -19,14 +20,119 @@ function shell(search='?preview=1'){
   const root={}, document={documentElement:root,body:node('body'),querySelector:node,
     addEventListener(type,fn){events[type]=fn}};
   root.requestFullscreen=async()=>{document.fullscreenElement=root;events.fullscreenchange()};
-  const mediaDevices={};
-  const vm=createContext({document,navigator:{mediaDevices},location:{search},
-    window:{addEventListener(){},RTCPeerConnection(){}},addEventListener(){},matchMedia:()=>({matches:false}),
-    URLSearchParams,TextEncoder,clearTimeout,clearInterval});
+  const sent=[],opened=[],requests=[];
+  const mediaDevices={getUserMedia:async opts=>{
+    requests.push(opts);
+    return {getVideoTracks:()=>[{getSettings:()=>({})}],getTracks:()=>[]};
+  }};
+  class RTCPeerConnection {
+    iceGatheringState='complete';
+    addTransceiver(){}
+    createDataChannel(){return {readyState:'open',send:data=>sent.push(JSON.parse(data))}}
+    async createOffer(){}
+    async setLocalDescription(){this.localDescription={sdp:'local'}}
+    async setRemoteDescription(description){this.remoteDescription=description}
+    close(){}
+  }
+  const location={search,hash,pathname:'/mosaic/'};
+  const vm=createContext({document,navigator:{mediaDevices},location,RTCPeerConnection,
+    history:{replaceState(){location.hash=''}},crypto:webcrypto,btoa,atob,TextDecoder,
+    fetch:async()=>({ok:true,text:async()=>'<script>'}),
+    window:{addEventListener(type,fn){events[type]=fn},RTCPeerConnection,
+      open(url){opened.push(url);return {close(){this.closed=true}}}},
+    addEventListener(){},matchMedia:()=>({matches:false}),
+    URLSearchParams,TextEncoder,setTimeout,clearTimeout,clearInterval});
   const run=code=>runInContext(code,vm);
   run(script);
-  return {run,node,mediaDevices,document,events,classes};
+  return {run,node,mediaDevices,document,events,classes,sent,opened,requests,location};
 }
+
+const qr='#'+'A'.repeat(24);
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+async function scan(mode){
+  const ui=shell('?v=9&mode='+mode,qr);
+  const {run,node,requests,opened,location}=ui;
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].audio,false);
+  assert.equal(location.hash,'');
+  for(let i=0;node('#next').disabled&&i<100;i++)await new Promise(resolve=>setTimeout(resolve,2));
+  assert.equal(node('#next').disabled,false);
+  assert.equal(opened.length,0);
+  assert.equal(node('#key').hidden,true);
+  assert.equal(run('current.active'),undefined);
+  return ui;
+}
+
+test('a bare link, missing mode or malformed code never requests a camera',()=>{
+  for(const [query,hash] of [['?mode=live',''],['',qr],['?mode=live','#BAD'],['?mode=unknown',qr]]){
+    const ui=shell(query,hash);
+    assert.equal(ui.requests.length,0);
+    assert.equal(ui.opened.length,0);
+  }
+});
+
+for(const [mode,title,ready] of [['live','Start live','live-verbal-v2'],['camera-demo','Start rehearsal','rehearsal']]){
+  test('one QR tap connects and starts '+mode+' only when the display loads',async()=>{
+    const {run,node,sent,opened,document,events}=await scan(mode);
+    assert.equal(node('#next span').textContent,title);
+    if(mode==='live')assert.match(node('#info').textContent,/consent.*PimEyes/);
+    node('form').onsubmit({preventDefault(){}});
+    node('form').onsubmit({preventDefault(){}});
+    assert.equal(opened.length,1);
+    const s=run('current');
+    const iv=webcrypto.getRandomValues(new Uint8Array(12));
+    const cipher=await webcrypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:Buffer.from('answer')},
+      s.key,Buffer.from('simulated answer'));
+    const answer=Buffer.concat([iv,new Uint8Array(cipher)]).toString('base64url');
+    await events.message({source:s.popup,origin:s.origin,data:{answer}});
+    assert.equal(s.popup.closed,true);
+    assert.equal(s.pc.remoteDescription.sdp,'simulated answer');
+    assert.ok(!s.active);
+    const msg={data:JSON.stringify({phase:'paired',mode,preview:false})};
+    run('current.channel').onmessage(msg);
+    await tick();
+    assert.ok(document.fullscreenElement);
+    assert.equal(run('current.active'),true);
+    assert.equal(sent.length,0);
+    run('window.mosaicDisplay(()=>{})');
+    run('current.channel').onmessage(msg);
+    assert.deepEqual(sent,[{action:'ready',mode:ready,still:true}]);
+  });
+}
+
+test('a rehearsal QR never arms a live Mac automatically',async()=>{
+  const {run,node,sent}=await scan('camera-demo');
+  node('form').onsubmit({preventDefault(){}});
+  run('current.channel').onmessage({data:JSON.stringify({phase:'paired',mode:'live'})});
+  await tick();
+  assert.equal(node('#next span').textContent,'Start live · full screen');
+  assert.equal(node('#error').hidden,false);
+  assert.ok(!run('current.active'));
+  assert.deepEqual(sent,[]);
+});
+
+test('pairing waits for Safari to return and fullscreen can be resumed without a second session',async()=>{
+  const {run,node,sent,document,events,opened}=await scan('live');
+  const root=document.documentElement;
+  const accept=root.requestFullscreen;
+  root.requestFullscreen=async()=>{throw Error('user gesture required')};
+  node('form').onsubmit({preventDefault(){}});
+  document.hidden=true;
+  run('current.channel').onmessage({data:JSON.stringify({phase:'paired',mode:'live'})});
+  await tick();
+  assert.ok(!run('current.active'));
+  document.hidden=false;
+  events.visibilitychange();
+  await tick();
+  assert.equal(run('current.active'),true);
+  assert.equal(node('#window-controls').hidden,false);
+  run('window.mosaicDisplay(()=>{})');
+  root.requestFullscreen=accept;
+  await node('#resume').onclick();
+  assert.equal(node('#window-controls').hidden,true);
+  assert.equal(sent.length,1);
+  assert.equal(opened.length,1);
+});
 
 test('test overlay follows three retries, departure, return, clear and next arrival',()=>{
   const {run,node}=shell();
@@ -57,22 +163,10 @@ test('installation mode ignores preview updates even when a search fails',()=>{
 
 for(const [search,preview] of [['?preview=1',false],['',true]]){
   test('Mac preview mode wins over a reused Safari tab with '+(search||'no query'),async()=>{
-    const {run,node,mediaDevices,classes}=shell(search);
+    const {run,node,classes}=shell(search);
     node('input').value='A'.repeat(24);
     node('#progress').hidden=true;
-    mediaDevices.getUserMedia=async()=>({getVideoTracks:()=>[{getSettings:()=>({})}]});
-    await run(`
-      globalThis.RTCPeerConnection=class {
-        iceGatheringState='complete';
-        addTransceiver(){}
-        createDataChannel(){return {readyState:'open',send(){}}}
-        async createOffer(){}
-        async setLocalDescription(){this.localDescription={sdp:'local'}}
-      };
-      globalThis.fetch=async()=>({ok:true,text:async()=>'<script>'});
-      makeKey=encrypt=async()=>null;
-      preview(current={})
-    `);
+    await run('preview(current={})');
     const channel=run('current.channel');
     channel.onmessage({data:JSON.stringify({phase:'paired',mode:'live',preview})});
     await run('enterMirror(current)');

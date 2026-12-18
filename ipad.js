@@ -3,7 +3,8 @@ const $=selector=>document.querySelector(selector);
 const setup=$('#setup'), mirror=$('iframe'), video=$('video'), input=$('input');
 const lens=$('#lens'), toggle=$('#toggle');
 const windowControls=$('#window-controls'), resume=$('#resume');
-const legacyPreview=new URLSearchParams(location.search).get('preview')==='1';
+const params=new URLSearchParams(location.search);
+const legacyPreview=params.get('preview')==='1';
 const progress=$('#progress');
 const stages={
   opening:'Starting camera',position:'Ready for the next person',steady:'Hold steady',
@@ -52,6 +53,8 @@ function showCamera(show){
 toggle.onclick=()=>showCamera(!document.body.classList.contains('preview'));
 const next=$('#next'), label=$('#next span'), cancel=$('#cancel'), error=$('#error');
 const initial=$('#info').textContent;
+const liveNotice='Get verbal consent before entry. Each visit can send up to four photos to PimEyes and display a name and public findings, including on return. Matches can be wrong.';
+const startLabels={'live':'Start live','camera-demo':'Start rehearsal','local':'Start diagnostics'};
 const full=()=>document.fullscreenElement||document.webkitFullscreenElement||navigator.standalone||
   matchMedia('(display-mode: standalone)').matches;
 const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -78,10 +81,15 @@ function portrait(){
 portrait();
 function clean(code){return code.toUpperCase().replace(/[\s-]/g,'')}
 function fill(code){input.value=code.match(/.{1,4}/g)?.join(' ')||''}
+let scanned=null;
 if(location.hash){
   const code=clean(location.hash.slice(1));
   history.replaceState(null,'',location.pathname+location.search);
-  if(/^[A-Z2-7]{24}$/.test(code))fill(code);
+  if(/^[A-Z2-7]{24}$/.test(code)){
+    fill(code);
+    const mode=params.get('mode');
+    if(Object.hasOwn(startLabels,mode))scanned={code,mode};
+  }
 }
 function address(code){
   if(!/^[A-Z2-7]{24}$/.test(code))throw Error('Enter all 24 characters of the code on your Mac.');
@@ -171,6 +179,12 @@ async function preview(s){
   if(!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection)
     throw Error('Open this page in Safari over HTTPS to use the camera.');
   s.origin='http://'+host+':8879';
+  if(scanned?.code===code){
+    s.requested=scanned.mode;
+    $('#key').hidden=true;
+    $('h1').textContent='Get ready';
+    $('#info').textContent='Your camera preview stays on this iPad until you tap Start.';
+  }
   next.disabled=true; cancel.hidden=false; error.hidden=true;
   label.textContent='Opening camera…';
   const stream=await navigator.mediaDevices.getUserMedia({
@@ -179,8 +193,14 @@ async function preview(s){
   if(s!==current){stream.getTracks().forEach(t=>t.stop());return}
   s.stream=stream; video.srcObject=stream; video.hidden=false;
   $('canvas').hidden=true; $('#key').hidden=true;
-  $('h1').textContent='Check framing';
-  $('#info').textContent='Center your face. Connect sends camera video to your Mac over Wi-Fi. A pairing tab will briefly open and close.';
+  $('h1').textContent=s.requested?'Ready?':'Check framing';
+  if(s.requested){
+    $('header span').textContent='Local preview';
+    $('#info').textContent='Start sends video to your Mac over Wi-Fi. '+(s.requested==='live'
+      ?liveNotice:s.requested==='local'?'Camera checks only. No searches.':'Fictional results only. No searches.');
+  }else{
+    $('#info').textContent='Connect sends camera video to your Mac over Wi-Fi. A pairing tab will briefly open and close.';
+  }
   await video.play();
   if(s!==current)return;
   const pc=s.pc=new RTCPeerConnection({iceServers:[],bundlePolicy:'max-bundle'});
@@ -217,11 +237,18 @@ async function preview(s){
       const live=s.live=message.mode==='live';
       // An iPad can reuse a Safari tab and type a new pairing code.
       s.preview=typeof message.preview==='boolean'?message.preview:legacyPreview;
+      if(s.startRequested && message.phase==='paired' && message.mode===s.requested){
+        s.pendingStart=true;
+        startWhenVisible(s);
+        return;
+      }
       $('header span').textContent=live?'Live visits':'Fictional rehearsal';
       $('h1').textContent='Connected';
-      $('#info').textContent=live?
-        'Get verbal consent before entry. Each visit can send up to four fresh photos to PimEyes automatically and display a name and public findings here. A return can show earlier findings. Matches can be wrong.':
-        'Enter full screen and hold still for a fictional reveal. The screen stays black between visits.';
+      $('#info').textContent=live?liveNotice:'Enter full screen to begin. No live searches.';
+      if(s.startRequested){
+        error.textContent='The Mac is in a different mode. Check the mode before starting.';
+        error.hidden=false;
+      }
       label.textContent=live?'Start live · full screen':'Enter full screen'; next.disabled=false;
     }
     s.receive?.(s.latest);
@@ -236,12 +263,17 @@ async function preview(s){
   s.payload=await encrypt(s.key,pc.localDescription.sdp);
   s.html=(await html).replace('<script>','<script src="ipad-display.js?v=2"></script><script>');
   if(current!==s)return;
-  label.textContent='Connect'; next.disabled=false;
+  label.textContent=s.requested?startLabels[s.requested]:'Connect'; next.disabled=false;
+}
+function startWhenVisible(s){
+  if(!s.pendingStart||document.hidden||s!==current)return;
+  s.pendingStart=false;
+  enterMirror(s,true);
 }
 function updateWindowControls(){
   windowControls.hidden=!current?.active||!!full();
 }
-async function enterMirror(s){
+async function enterMirror(s,automatic=false){
   const root=document.documentElement;
   if(!full()&&!s.windowed){
     try{
@@ -250,14 +282,19 @@ async function enterMirror(s){
       else throw Error();
     }catch{
       if(current!==s||s.active)return;
-      s.windowed=true;
-      error.hidden=false;
-      error.textContent='Safari declined full screen. Use a regular iPad Safari window, or continue with the toolbar.';
-      label.textContent='Continue in Safari';
-      return;
+      if(!automatic){
+        s.windowed=true;
+        error.hidden=false;
+        error.textContent='Safari declined full screen. Use a regular iPad Safari window, or continue with the toolbar.';
+        label.textContent='Continue in Safari';
+        return;
+      }
+      // Safari may require another tap after the pairing tab closes.
+      // Keep the full screen control available in the running mirror.
     }
   }
   if(current!==s||s.channel.readyState!=='open')return;
+  if(automatic&&document.hidden){s.pendingStart=true;return}
   if(s.active){updateWindowControls();return}
   error.hidden=true;
   lens.append(video); lens.hidden=false;
@@ -296,6 +333,7 @@ window.mosaicDisplay=receive=>{
 };
 function connect(s){
   next.disabled=true; label.textContent='Connecting…';
+  s.startRequested=!!s.requested;
   s.popup=window.open(s.origin+'/pair#'+s.payload,'mosaic-pair','popup,width=440,height=300');
   if(!s.popup)return fail('Allow pop-ups for this page in Safari, then try again.');
   s.timer=setTimeout(()=>{if(current===s)fail('Cannot reach the Mac. Check local network access and Wi-Fi, then scan its latest code.')},25000);
@@ -306,15 +344,12 @@ window.addEventListener('message',async e=>{
   s.answered=true;
   try{
     if(typeof e.data?.answer!=='string')throw Error();
+    if(!s.popup.closed)s.popup.close();
     const sdp=await decrypt(s.key,e.data.answer);
     await s.pc.setRemoteDescription({type:'answer',sdp});
   }catch{if(current===s)fail('Pairing failed. Scan the newest QR code on your Mac.')}
 });
-$('form').onsubmit=e=>{
-  e.preventDefault();
-  if(current?.paired){enterMirror(current);return}
-  if(current?.payload){connect(current);return}
-  if(current)return;
+function prepareCamera(){
   const s=current={};
   preview(s).catch(e=>{
     if(current!==s)return;
@@ -322,9 +357,20 @@ $('form').onsubmit=e=>{
     else if(e.name==='NotFoundError')fail('No camera found. Open this link on the iPad.');
     else fail(e.message||'Could not start video. Please try again.');
   });
+}
+$('form').onsubmit=e=>{
+  e.preventDefault();
+  if(next.disabled)return;
+  if(current?.paired){enterMirror(current);return}
+  if(current?.payload){connect(current);return}
+  if(!current)prepareCamera();
 };
 cancel.onclick=$('#disconnect').onclick=()=>fail('');
 addEventListener('pagehide',()=>fail(''));
 document.addEventListener('visibilitychange',()=>{
   if(current?.active && document.hidden)fail('Camera paused. Scan the latest code on the Mac to resume.');
+  if(current?.pendingStart)startWhenVisible(current);
 });
+// Only an explicit scan with a complete code and known mode opens a preview.
+// No offer leaves this page until the operator presses the labeled button.
+if(scanned)prepareCamera();

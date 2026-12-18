@@ -11,7 +11,7 @@
 <title>Mosaic · iPad</title>
 <link rel="icon" href="mosaic.svg" type="image/svg+xml">
 <link rel="stylesheet" href="ipad.css?v=7">
-<script defer src="ipad.js?v=8"></script>
+<script defer src="ipad.js?v=9"></script>
 </head>
 <body>
 <div id="setup">
@@ -24,7 +24,7 @@
   </div>
   <form>
     <h1>Pair your <br>iPad</h1>
-    <p id="info">Open <strong>Start Wireless.command</strong> on your Mac. Scan its QR code with your iPad or enter the code below.</p>
+    <p id="info">Run <strong>mosaic</strong> on your Mac. Scan the QR code with your iPad or enter the code below.</p>
     <label id="key">Pairing code
       <input type="text" aria-label="Pairing code" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Enter code from Mac" maxlength="40">
     </label>
@@ -33,14 +33,14 @@
     <button type="button" id="cancel" hidden>Cancel</button>
   </form>
 </main>
-<footer><span>Pairing never starts a search</span><a href="mirror_pipeline/static/waterfall-preview.html">Preview without camera ↗</a></footer>
+<footer><span>Only Start live enables searches</span><a href="mirror_pipeline/static/waterfall-preview.html">Preview without camera ↗</a></footer>
 </div>
 <div id="lens" hidden></div>
 <iframe title="Mosaic mirror" hidden></iframe>
 <aside id="progress" hidden><small id="visit"></small><strong id="stage"></strong></aside>
 <button id="toggle" type="button" hidden>Hide camera</button>
 <div id="window-controls" hidden>
-  <button id="resume" type="button">Resume full screen</button>
+  <button id="resume" type="button">Full screen</button>
   <button id="disconnect" type="button">Disconnect</button>
 </div>
 </body>

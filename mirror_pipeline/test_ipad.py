@@ -18,6 +18,15 @@ from reveal_research import Visit
 
 
 class WirelessTests(unittest.TestCase):
+    def test_qr_mode_matches_the_receiver_and_keeps_pairing_key_out_of_query(self):
+        for live, diagnostic, preview, mode in [
+                (False, False, False, 'camera-demo'), (True, False, False, 'live'),
+                (True, False, True, 'live'), (False, True, False, 'local')]:
+            station = Station('192.168.1.20', diagnostic, Mock() if live else None, preview)
+            self.assertIn('&mode=' + mode, station.site)
+            self.assertEqual('&preview=1' in station.site, preview)
+            self.assertNotIn(station.code, station.site)
+
     def test_only_the_current_code_and_direction_can_open_a_pairing_message(self):
         code = code_for('192.168.1.30')
         message = seal(code, 'wireless test', b'offer')

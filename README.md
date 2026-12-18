@@ -8,9 +8,12 @@ mirror while the Mac selects a steady frame. No microphone is used.
 ## One-command startup
 
 Run **`mosaic`** in Terminal on the configured Mac. Allow the connection in
-regular Chrome if prompted. Scan the QR with the iPad, then tap **Start camera**,
-**Connect** and **Start live · full screen**. Get verbal consent before anyone
-enters view. Each visit can send up to four fresh photos to PimEyes.
+regular Chrome if prompted. Get verbal consent before anyone enters view.
+Scan the QR on the iPad, allow camera access if asked, then tap **Start live**.
+The preview stays on the iPad until that tap. Mosaic connects and requests
+full screen. If Safari shows **Full screen**, tap it to hide the controls.
+Live searches can already run while the toolbar is visible. Each visit can
+send up to four fresh photos to PimEyes.
 
 Keep Terminal open. It shows pairing, video health, visit and attempt numbers,
 search and PDF timings, research activity, display confirmations and departure.
@@ -42,10 +45,11 @@ progress. Stop the receiver before changing modes.
    and keep Terminal open. Allow local network access if prompted.
 2. Scan the QR code with the iPad Camera and open it in Safari. You can also
    open the iPad link above and type the Mac's code. Codes expire in 15 minutes.
-3. Tap **Start camera**, allow camera access, check framing, then tap **Connect**.
+3. Allow camera access if asked, check framing, then tap **Start rehearsal**.
    A temporary tab exchanges encrypted connection details with the Mac and closes.
-   Tap **Enter full screen**. Keep the mirror tab in the foreground. The screen
-   stays black between visits. iPadOS can still show its camera privacy indicator.
+   If you typed a code manually, tap **Start camera**, **Connect**, then **Enter
+   full screen**. Keep Safari in the foreground. The screen stays black between
+   visits. iPadOS can still show its camera privacy indicator.
 4. Center your face and hold still. Other people can stay in the background.
    Move away for 10 seconds. The fictional text should clear and a fresh
    foreground arrival should trigger a new selection.
@@ -75,8 +79,9 @@ The software cannot check consent or distinguish namesakes.
    shown. Keep the dedicated search tab untouched. Scan the new QR from the
    **Live visits** window. The Mac shows elapsed seconds from the first steady
    frame through photo selection, search start, results and report verification.
-3. In Safari tap **Start camera**, **Connect**, then **Start live · full screen**.
-   This arms the whole session. Keep the setup operator out of view. There is no
+3. Tap **Start live** on the iPad. For manual codes, tap **Start camera**,
+   **Connect**, then **Start live · full screen**. Either path arms the whole
+   session. Keep the setup operator out of view. There is no
    per-person button. Every fresh steady foreground arrival can start a real
    search and consume account capacity.
 4. The participant faces the iPad and stays through the reveal. Background people
@@ -96,8 +101,8 @@ The software cannot check consent or distinguish namesakes.
    uncertain. Verification, new terms, sign-in and report errors stop the run.
    The Mac shows each attempt. In preview mode the iPad also shows the reason,
    a 10-second walk-away countdown, and the start of the next visit.
-6. Leaving full screen keeps the mirror and searches active. Tap **Resume full
-   screen** or **Disconnect**. You can also close the iPad tab or press
+6. Leaving full screen keeps the mirror and searches active. Tap **Full screen**
+   or **Disconnect**. You can also close the iPad tab or press
    Control-C in Terminal to end the session. Restart
    the launcher for a new live pairing. Keep Chrome debugging enabled.
 

@@ -25,7 +25,7 @@ from mirror_reveal import MAX_ATTEMPTS, Installation, background, settings, warm
 from reveal_codex import JobError
 from mirror_terminal import Console, log
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=8'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=9'
 PORT = 8879
 STATIC = Path(__file__).resolve().with_name('static')
 PAIR_TTL = 15 * 60
@@ -434,7 +434,10 @@ class Station:
     def __init__(self, host, diagnostic=False, live_app=None, preview=False):
         self.host = host
         self.preview = preview
-        self.site = SITE + ('&preview=1' if preview else '')
+        # The QR labels the Start button before connecting. The paired Mac
+        # must still confirm the same mode before the iPad can arm a visit.
+        mode = 'live' if live_app else 'local' if diagnostic else 'camera-demo'
+        self.site = f'{SITE}&mode={mode}' + ('&preview=1' if preview else '')
         self.diagnostic = diagnostic
         self.live_app = live_app
         self.finished = asyncio.Event()
