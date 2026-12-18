@@ -30,7 +30,7 @@ function shell(search='?preview=1'){
 
 test('test overlay follows three retries, departure, return, clear and next arrival',()=>{
   const {run,node}=shell();
-  run('current={active:true, live:true}');
+  run('current={active:true, live:true, preview:true}');
   function show(status,attempt=1,empty=0,visits=1){
     const data={status,attempt,limit:4,visits,empty,clearAfter:10,retryReason:'no_match'};
     run('showProgress(current,'+JSON.stringify(data)+')');
@@ -55,9 +55,38 @@ test('installation mode ignores preview updates even when a search fails',()=>{
   assert.equal(node('#stage').textContent,undefined);
 });
 
+for(const [search,preview] of [['?preview=1',false],['',true]]){
+  test('Mac preview mode wins over a reused Safari tab with '+(search||'no query'),async()=>{
+    const {run,node,mediaDevices,classes}=shell(search);
+    node('input').value='A'.repeat(24);
+    node('#progress').hidden=true;
+    mediaDevices.getUserMedia=async()=>({getVideoTracks:()=>[{getSettings:()=>({})}]});
+    await run(`
+      globalThis.RTCPeerConnection=class {
+        iceGatheringState='complete';
+        addTransceiver(){}
+        createDataChannel(){return {readyState:'open',send(){}}}
+        async createOffer(){}
+        async setLocalDescription(){this.localDescription={sdp:'local'}}
+      };
+      globalThis.fetch=async()=>({ok:true,text:async()=>'<script>'});
+      makeKey=encrypt=async()=>null;
+      preview(current={})
+    `);
+    const channel=run('current.channel');
+    channel.onmessage({data:JSON.stringify({phase:'paired',mode:'live',preview})});
+    await run('enterMirror(current)');
+    channel.onmessage({data:JSON.stringify({diagnostics:{status:'complete',attempt:1,limit:4,visits:1}})});
+    assert.equal(classes.has('preview'),preview);
+    assert.equal(node('#toggle').hidden,!preview);
+    assert.equal(node('#progress').hidden,!preview);
+    if(preview)assert.match(node('#stage').textContent,/No supported name/);
+  });
+}
+
 test('fullscreen exit keeps the live display and resume preserves the preview choice',async()=>{
   const {run,node,document,events,classes}=shell();
-  await run('enterMirror(current={channel:{readyState:"open",send(){}},html:"initial"})');
+  await run('enterMirror(current={preview:true,channel:{readyState:"open",send(){}},html:"initial"})');
   assert.ok(classes.has('preview'));
   node('#toggle').onclick();
   document.fullscreenElement=null;

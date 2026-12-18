@@ -25,7 +25,7 @@ from mirror_reveal import MAX_ATTEMPTS, Installation, background, settings, warm
 from reveal_codex import JobError
 from mirror_terminal import Console, log
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=7'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=8'
 PORT = 8879
 STATIC = Path(__file__).resolve().with_name('static')
 PAIR_TTL = 15 * 60
@@ -193,6 +193,9 @@ class WirelessVisit:
                 self.frames.push(frame.to_ndarray(format='bgr24'))
         except MediaStreamError:
             pass
+        except Exception as exc:
+            # Do not re-raise a failed decoder task during peer cleanup.
+            log('VIDEO', f'Video stream failed ({type(exc).__name__}). Disconnecting the iPad.')
         finally:
             self.done.set()
 
@@ -262,7 +265,6 @@ class WirelessVisit:
                     self.done.set()
                 elif action == 'painted':
                     self.app.painted(data, self.display)
-                    self.painted = self.app.current.painted_ms
                 elif action == 'leave' and not self.app.args.live:
                     run = self.app.current
                     if run and run.id == data.get('id') and self.app.owner == self.display:
@@ -300,23 +302,32 @@ class WirelessVisit:
     def display_view(self, run):
         """Keep transport interruptions separate from browser cancellation."""
         app = self.app
-        if run and run.id != self.last_visit:
-            self.last_visit = run.id
-            self.last_outcome = ''
-            self.painted = None
         if run:
-            # Only elapsed seconds go to the operator. Keep terminal timings
-            # through wait_clear even after the photo and visit are removed.
-            self.timings = {k: run.timings[k] for k in OPERATOR_TIMINGS if k in run.timings}
-        elif app.camera_phase != 'wait_clear':
-            self.timings = {}
-        view = run.screen() if run else app.idle()
+            if run.id != self.last_visit:
+                self.last_visit = run.id
+                self.last_outcome = ''
+            # A corrected name needs a new iPad confirmation. Read the screen
+            # and the matching acknowledgment before research can revise it.
+            with run.lock:
+                view = run.screen()
+                self.timings = {k: run.timings[k] for k in OPERATOR_TIMINGS if k in run.timings}
+                self.painted = run.painted_ms
+                if run.revision:
+                    updated = run.timings.get('nameUpdatedPainted')
+                    self.painted = None if updated is None else round(updated * 1000)
+        else:
+            view = app.idle()
+            if app.camera_phase != 'wait_clear':
+                self.timings = {}
+                self.painted = self.last_visit = None
+                self.last_outcome = ''
         if run and self.progress.get('reason') == 'handoff':
             view = dict(phase='handoff', visit=run.id)
         view['mode'] = app.args.mode
         status = view.get('phase', 'Connected')
         if view.get('name'):
-            if run.painted_ms is None:
+            if self.painted is None:
+                self.last_outcome = ''
                 status = 'sending'
             else:
                 status = 'revealed' if app.args.live else 'Fictional reveal'
@@ -366,7 +377,7 @@ class WirelessVisit:
                         return
                     self.status = 'paired'
                     if now >= heartbeat:
-                        ch.send(json.dumps(dict(phase='paired', mode=app.args.mode)))
+                        ch.send(json.dumps(dict(phase='paired', mode=app.args.mode, preview=self.preview)))
                         heartbeat = now + 1
                     await asyncio.sleep(.05)
                     continue
@@ -407,14 +418,16 @@ class WirelessVisit:
 
     async def close(self):
         self.done.set()
-        await asyncio.to_thread(self.app.close)
-        self.frames.close()
-        self.app.displays.clear()
-        if self.video:
-            self.video.cancel()
-            with suppress(asyncio.CancelledError, MediaStreamError):
-                await self.video
-        await self.peer.close()
+        try:
+            await asyncio.to_thread(self.app.close)
+        finally:
+            self.frames.close()
+            self.app.displays.clear()
+            if self.video:
+                self.video.cancel()
+                with suppress(asyncio.CancelledError, MediaStreamError):
+                    await self.video
+            await self.peer.close()
 
 
 class Station:
@@ -465,14 +478,16 @@ class Station:
             await self.finish(visit)
 
     async def finish(self, visit):
-        await visit.close()
-        self.visit = self.task = None
-        if self.live_app:
-            self.finished.set()
-            print('Live session disconnected. Further searches disabled.', flush=True)
-            return
-        self.rotate()
-        print('Disconnected · scan the new code to reconnect.', flush=True)
+        try:
+            await visit.close()
+        finally:
+            self.visit = self.task = None
+            if self.live_app:
+                self.finished.set()
+                log('SESSION', 'Live session disconnected. Further searches disabled.')
+            else:
+                self.rotate()
+                log('SESSION', 'Disconnected. Scan the new code to reconnect.')
 
     async def shutdown(self, app):
         if self.visit:

@@ -3,7 +3,7 @@ const $=selector=>document.querySelector(selector);
 const setup=$('#setup'), mirror=$('iframe'), video=$('video'), input=$('input');
 const lens=$('#lens'), toggle=$('#toggle');
 const windowControls=$('#window-controls'), resume=$('#resume');
-const testing=new URLSearchParams(location.search).get('preview')==='1';
+const legacyPreview=new URLSearchParams(location.search).get('preview')==='1';
 const progress=$('#progress');
 const stages={
   opening:'Starting camera',position:'Ready for the next person',steady:'Hold steady',
@@ -14,10 +14,11 @@ const stages={
   research:'Checking sources',sending:'Sending results',revealed:'Results on screen',
   poor_quality:'Photo too blurry',no_match:'No match',start_timeout:'Search didn’t start',
   picker_timeout:'Picker unavailable',blocked:'Search stopped',not_shown:'No result displayed',
-  hidden:'Waiting for a clear view',wait_clear:'Waiting for departure'
+  hidden:'Waiting for a clear view',wait_clear:'Waiting for departure',
+  complete:'No supported name · Waiting for departure'
 };
 function showProgress(s,d){
-  if(!testing||!s.active||!s.live)return;
+  if(!s.preview||!s.active||!s.live)return;
   const {status,attempt,limit,visits,empty,clearAfter,retryReason}=d;
   const waiting=['opening','position','steady','face_camera','multiple','low_resolution','capturing'].includes(status);
   const retrying=status==='retrying'||status==='recapturing';
@@ -214,6 +215,8 @@ async function preview(s){
     if(!s.paired){
       clearTimeout(s.timer); s.paired=true;
       const live=s.live=message.mode==='live';
+      // An iPad can reuse a Safari tab and type a new pairing code.
+      s.preview=typeof message.preview==='boolean'?message.preview:legacyPreview;
       $('header span').textContent=live?'Live visits':'Fictional rehearsal';
       $('h1').textContent='Connected';
       $('#info').textContent=live?
@@ -259,8 +262,8 @@ async function enterMirror(s){
   error.hidden=true;
   lens.append(video); lens.hidden=false;
   video.play().catch(()=>{});
-  toggle.hidden=!testing;
-  showCamera(testing);
+  toggle.hidden=!s.preview;
+  showCamera(s.preview);
   setup.hidden=true; mirror.hidden=false;
   s.active=true;
   resume.hidden=!(root.requestFullscreen||root.webkitRequestFullscreen);

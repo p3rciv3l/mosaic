@@ -104,6 +104,13 @@ class ForegroundTests(unittest.TestCase):
         self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')],
                          ['selected', 'cleared', 'selected'])
 
+    def test_arrival_on_clear_deadline_starts_fresh_even_with_retry_pending(self):
+        for gap, expected in [(299, ['selected', 'retake']), (300, ['selected', 'cleared', 'selected'])]:
+            with self.subTest(gap=gap):
+                events = self.stream([[MAIN]]*16 + [[]]*gap + [[MAIN]]*20, retry_at=20)
+                self.assertEqual([e[0] for e in events if e[0] in ('selected', 'cleared', 'retake')],
+                                 expected)
+
     def test_matched_face_reacquires_torso_after_a_step_then_head_turn(self):
         from mirror_presence import Person
         before, after = Person(.1,.12,.35,.85), Person(.44,.12,.35,.85)

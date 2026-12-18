@@ -145,6 +145,20 @@ def _track(args, stop, update, tracker, bodies):
         if stop.is_set() or time.monotonic()-now > config.dropout:
             continue
         if active is not None:
+            # A returning face on the deadline must start a new visit. A
+            # stalled feed, in contrast, cannot prove continuous absence.
+            if now-last > .6:
+                missing = None
+            if missing is not None and now-missing + 1e-9 >= timeout:
+                gate.reset()
+                samples.clear()
+                active = body = missing = last = None
+                update('cleared' if args.clear_after else 'departed')
+                if retry is not None:
+                    retry.clear()
+                if monitor:
+                    monitor(None, 0, len(faces))
+                continue
             # Keep following the person's body even while the face is turned
             # away or cropped. A competing face is never a handoff signal.
             matching = [f for f in faces if active.tracks(f)]
@@ -166,24 +180,15 @@ def _track(args, stop, update, tracker, bodies):
                 missing = None
                 update('present')
             else:
-                if missing is None or now-last > .6:
+                if missing is None:
                     missing = now
-                elapsed = now-missing
-                if elapsed >= timeout:
-                    gate.reset()
-                    samples.clear()
-                    active = body = missing = None
-                    update('cleared' if args.clear_after else 'departed')
-                    if retry is not None:
-                        retry.clear()
-                elif elapsed < .55:
+                if now-missing < .55:
                     update('present')
                 else:
                     update('absent' if args.clear_after else 'hidden')
             if monitor:
                 tracking = 'face' if face else 'body' if body_seen else 'away'
-                monitor(None, now-missing if missing is not None else 0, len(faces),
-                        tracking if active is not None else None)
+                monitor(None, now-missing if missing is not None else 0, len(faces), tracking)
             last = now
             if retry is None or not retry.is_set():
                 continue

@@ -12,7 +12,7 @@ from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, V
 from cryptography.exceptions import InvalidTag
 import numpy as np
 
-from mirror_ipad import WirelessVisit, WirelessFrames, code_for, seal, unseal
+from mirror_ipad import Station, WirelessVisit, WirelessFrames, code_for, seal, unseal
 from mirror_reveal import Installation, settings
 from reveal_research import Visit
 
@@ -40,10 +40,85 @@ class WirelessTests(unittest.TestCase):
 
 
 class PeerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_search_timeout_and_stage_times_stay_visible_until_next_arrival(self):
+    def receiver(self):
         with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
             receiver = WirelessVisit()
         self.addAsyncCleanup(receiver.close)
+        return receiver
+
+    async def test_revised_name_needs_its_own_display_acknowledgment(self):
+        receiver = self.receiver()
+        app = receiver.app
+        app.displays[receiver.display] = object()
+        run = Visit(demo=True)
+        app.activate(run, receiver.display)
+        run.name = 'Mara Vale'
+        receiver.display_view(run)
+        def confirm(revision):
+            receiver.message(json.dumps(dict(action='painted', id=run.id, revision=revision)))
+            receiver.display_view(run)
+        confirm(0)
+        self.assertEqual(receiver.status, 'Fictional reveal')
+        run.name, run.revision = 'Elio Drake', 1
+        confirm(0)
+        self.assertEqual(receiver.status, 'sending')
+        self.assertIsNone(receiver.painted)
+        confirm(1)
+        self.assertEqual(receiver.status, 'Fictional reveal')
+        self.assertIsNotNone(receiver.painted)
+
+    async def test_fresh_arrival_does_not_inherit_old_display_confirmation(self):
+        receiver = self.receiver()
+        run = Visit(demo=True)
+        run.name = 'Mara Vale'
+        run.painted_ms = 87
+        receiver.display_view(run)
+        self.assertEqual(receiver.painted, 87)
+        receiver.app.camera_phase = 'position'
+        receiver.display_view(None)
+        self.assertIsNone(receiver.painted)
+        self.assertFalse(receiver.last_outcome)
+
+    async def test_decode_failure_releases_the_live_station(self):
+        receiver = self.receiver()
+        station = Station('192.168.1.20', live_app=receiver.app)
+        station.visit = receiver
+        class BrokenTrack:
+            async def recv(self):
+                raise RuntimeError('Synthetic decode error')
+        receiver.video = asyncio.create_task(receiver.receive(BrokenTrack()))
+        await asyncio.wait_for(receiver.done.wait(), 1)
+        await station.finish(receiver)
+        self.assertTrue(station.finished.is_set())
+        self.assertIsNone(station.visit)
+        self.assertEqual(receiver.peer.connectionState, 'closed')
+
+    async def test_pairing_announces_the_mac_preview_choice(self):
+        for preview in (True, False):
+            receiver = self.receiver()
+            receiver.preview = preview
+            receiver.channel = Mock(readyState='open')
+            receiver.channel.send.side_effect = lambda message, event=receiver.done: event.set()
+            receiver.frames.push(np.zeros((20, 20, 3), dtype=np.uint8))
+            await asyncio.wait_for(receiver.run(), 1)
+            paired = json.loads(receiver.channel.send.call_args.args[0])
+            self.assertEqual(paired['phase'], 'paired')
+            self.assertIs(paired.get('preview'), preview)
+
+    async def test_failed_session_cleanup_still_disconnects_the_ipad(self):
+        receiver = self.receiver()
+        station = Station('192.168.1.20', live_app=receiver.app)
+        station.visit = receiver
+        with patch.object(receiver.app, 'close', side_effect=OSError('Synthetic cleanup error')):
+            with self.assertRaises(OSError):
+                await station.finish(receiver)
+        self.assertTrue(station.finished.is_set())
+        self.assertIsNone(station.visit)
+        self.assertTrue(receiver.frames.closed)
+        self.assertEqual(receiver.peer.connectionState, 'closed')
+
+    async def test_search_timeout_and_stage_times_stay_visible_until_next_arrival(self):
+        receiver = self.receiver()
         run = Visit()
         run.status('browser')
         run.timings.update(pickerRequested=.65, unrelated=1)
@@ -135,9 +210,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(receiver.submissions, 5)
 
     async def test_uncertain_search_or_report_failure_never_schedules_a_retake(self):
-        with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
-            receiver = WirelessVisit()
-        self.addAsyncCleanup(receiver.close)
+        receiver = self.receiver()
         app = receiver.app
         app.args.live = True
         for timings, status in [({}, 'blocked'), ({'searchStarted': 1}, 'poor_quality'),
@@ -154,9 +227,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(receiver.retry.is_set())
 
     async def test_only_requested_still_chunks_join_in_channel_order(self):
-        with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
-            receiver = WirelessVisit()
-        self.addAsyncCleanup(receiver.close)
+        receiver = self.receiver()
         receiver.channel = Mock(readyState='open')
         def reply(request):
             nonce = json.loads(request)['still'].encode()
@@ -169,9 +240,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(receiver.pending)
 
     async def test_display_claim_only_after_paint_and_no_success_on_interruption(self):
-        with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
-            receiver = WirelessVisit()
-        self.addAsyncCleanup(receiver.close)
+        receiver = self.receiver()
         run = Visit(demo=True)
         run.name = 'Mara Vale'
         receiver.display_view(run)
