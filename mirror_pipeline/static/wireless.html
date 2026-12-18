@@ -37,19 +37,25 @@ const instructions={
   Connecting:['Connecting','Keep Safari open. The pairing tab will close on its own.'],
   paired:['Paired','Start full screen on the iPad. Selection begins after that tap.'],
   intake:['Selected','Preparing a single photo.'],
-  browser:['Searching','Stay in view while Chrome works. Do not touch the search tab.'],
+  browser:['Opening search','Preparing the signed-in Chrome tab.'],
+  uploaded:['Photo selected','Waiting for the search to start.'],
+  searching:['Searching','Waiting for results from PimEyes.'],
+  report_pending:['Getting report','Waiting for the PDF.'],
+  sending:['Sending to iPad','Waiting for the iPad to display the name.'],
+  handoff:['Checking movement','Keeping the screen clear while the foreground changes.'],
   reading:['Reading report','Stay in view.'],
   research:['Checking sources','Stay in view. The iPad will show verified results.'],
-  revealed:['On screen','Step out of view for 10 seconds to clear.'],
-  blocked:['Stopped','The search could not finish. Check Terminal before the next visit.'],
-  no_match:['No match','Step out of view for 10 seconds to reset.'],
-  hidden:['Paused','The participant left before the search. Keep the frame empty for 10 seconds.'],
+  revealed:['On screen','The iPad confirmed the name was displayed.'],
+  blocked:['Search stopped','No result displayed. Check Terminal for the reason.'],
+  not_shown:['No result displayed','The visit ended before the iPad confirmed a result.'],
+  no_match:['No match','The search returned no match. Nothing was displayed.'],
+  hidden:['Paused','Waiting for a clear view of the foreground face.'],
   opening:['Starting up','The camera is connected. Loading the detectors.'],
   position:['Ready','Look toward the iPad. Center the main face about an arm’s length away.'],
   face_camera:['Face the iPad','Look toward the front camera in good light.'],
   steady:['Hold still','Keep your face in view for a moment.'],
   multiple:['Looking for a lead','Two faces look equally prominent. One participant can move closer to the center.'],
-  wait_clear:['Visit finished','Waiting for the next foreground face. Background people can stay.'],
+  wait_clear:['Waiting','Waiting for the next foreground face. Background people can stay.'],
   locked:['Frame selected','Step out of view until the detector resets.'],
   'Fictional reveal':['On screen','The iPad should show Mara Vale. Step out of view for 10 seconds to clear.']
 };
@@ -73,7 +79,7 @@ async function update(){
       const [title,hint]=instructions[s.status]||[s.status.replaceAll('_',' '),''];
       el('phase').textContent=title;
       const why=s.status==='wait_clear'?reasons[s.reason]:'';
-      const progress=s.empty>0?' Foreground face absent for '+s.empty.toFixed(1)+' s.':'';
+      const progress=s.empty>0?' Participant out of view for '+s.empty.toFixed(1)+' s.':'';
       el('help').textContent=(why?why+' ':'')+hint+progress;
       el('resolution').textContent=s.size?s.size+'  /  '+fps+' fps':'Waiting for video';
       const paint=s.painted!=null?' · Last name displayed in '+s.painted+' ms':'';

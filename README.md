@@ -55,10 +55,11 @@ The software cannot check consent or distinguish namesakes.
 4. The participant faces the iPad and stays through the reveal. Background people
    can remain. Mosaic weighs face size, position and pose. If two faces compete,
    one can move closer. The selected crop excludes other detected faces.
-   A distinct foreground replacement can take over after 1.2 seconds and a fresh
-   steady selection. Otherwise the visit clears after 10 seconds without the
-   tracked face. Tracking uses geometry and can confuse people who trade places
-   or move abruptly. A blocked request is never replayed within the same visit.
+   After selection, MediaPipe tracks the participant’s body and face. A head
+   turn, fidget or second face does not start another search. The visit clears
+   after both the tracked body and face have been missing for 10 continuous
+   seconds. Tracking uses geometry and can confuse people who trade places or
+   overlap. A blocked request is never replayed within the same visit.
 5. Close the iPad tab or press Control-C in Terminal to end the session. Restart
    the launcher for a new live pairing. Keep Chrome debugging enabled.
 

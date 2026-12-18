@@ -1,11 +1,12 @@
 """Wireless visitor tracking by face geometry, with no identity comparison."""
 
 from collections import deque
+from contextlib import closing
 from dataclasses import dataclass, replace
 import math
 import time
 
-from mirror_capture import jpeg
+from mirror_capture import PersonDetector, jpeg
 from mirror_presence import Person, PresenceGate
 
 
@@ -21,9 +22,9 @@ class Face(Person):
     def tracks(self, other):
         # The same foreground box may move and change size between frames.
         size = min(self.w*self.h, other.w*other.h)
-        if max(self.w*self.h, other.w*other.h) > 3*size:
+        if max(self.w*self.h, other.w*other.h) > 5*size:
             return False
-        return all(abs(a-b) <= .62*max(u,v) for a,b,u,v in
+        return all(abs(a-b) <= .78*max(u,v) for a,b,u,v in
                    zip(self.center, other.center, (self.w,self.h), (other.w,other.h)))
 
 
@@ -65,18 +66,55 @@ def faces_in_frame(tracker, frame):
     h,w = frame.shape[:2]
     scale = min(1,640/max(h,w))
     small = cv2.resize(frame,(round(w*scale),round(h*scale)))
-    return [Face(**box) for box in tracker.rectangles(small)]
+    boxes = tracker.rectangles(small)
+    if boxes or h == w:
+        return [Face(**box) for box in boxes]
+    # A tall portrait frame is letterboxed by BlazeFace. Try the middle square
+    # at full detector resolution before declaring that a face disappeared.
+    h,w = small.shape[:2]
+    side = min(h,w)
+    left,top = (w-side)//2,(h-side)//2
+    boxes = tracker.rectangles(small[top:top+side,left:left+side])
+    return [Face((left+b['x']*side)/w,(top+b['y']*side)/h,b['w']*side/w,b['h']*side/h,
+                 frontal=b.get('frontal',True)) for b in boxes]
+
+
+def associated_body(face, people):
+    """Assign the selected face to the closest plausible upper body."""
+    x, y = face.center
+    candidates = [p for p in people if p.confidence >= .32 and p.w >= face.w*.82
+                  and p.h >= face.h*1.2 and p.x <= x <= p.x+p.w
+                  and p.y-.14*p.h <= y <= p.y+.55*p.h]
+    return min(candidates, key=lambda p: math.hypot(x-p.center[0],y-p.y-.23*p.h),
+               default=None)
+
+
+def follow_body(previous, people):
+    """Follow a moving torso by overlap. A separate bystander cannot take over."""
+    def overlap(p):
+        dx = min(p.x+p.w,previous.x+previous.w) - max(p.x,previous.x)
+        dy = min(p.y+p.h,previous.y+previous.h) - max(p.y,previous.y)
+        common = max(dx,0)*max(dy,0)
+        return common/(p.w*p.h+previous.w*previous.h-common)
+    best = max(people, key=overlap, default=None)
+    return best if best and overlap(best) >= .24 else None
 
 
 def follow_foreground(args, stop, update, tracker):
-    config = replace(args.capture, min_area=.006, center_shift=.06, scale_ratio=1.5)
+    with closing(PersonDetector(args.detector, args.capture.exit_confidence)) as bodies:
+        _track(args, stop, update, tracker, bodies)
+
+
+def _track(args, stop, update, tracker, bodies):
+    config = replace(args.capture, min_area=.006, center_shift=.10, scale_ratio=1.7)
     gate = PresenceGate(config, rolling=True)
     samples = deque(maxlen=config.shots)
     reader = args.source
     monitor = getattr(args,'monitor',None)
-    active = missing = replacement = replacing_since = last = None
+    active = body = missing = last = None
     timeout = args.clear_after or config.leave
     next_detect = 0
+    next_body = 0
     while not stop.is_set():
         offset,frame = reader.read()
         now = reader.origin+offset
@@ -86,41 +124,48 @@ def follow_foreground(args, stop, update, tracker):
         faces = faces_in_frame(tracker,frame)
         if stop.is_set() or time.monotonic()-now > config.dropout:
             continue
-        target,phase = primary(faces,frame.shape)
         if active is not None:
+            # Keep following the person's body even while the face is turned
+            # away or cropped. A competing face is never a handoff signal.
             matching = [f for f in faces if active.tracks(f)]
-            if matching:
-                active = min(matching,key=lambda f:math.dist(f.center,active.center))
-                missing = replacement = replacing_since = None
+            face = min(matching, key=lambda f:math.dist(f.center, active.center), default=None)
+            if now >= next_body:
+                people = bodies.detect(frame)
+                next_body = now + .10
+                tracked = follow_body(body, people) if body else associated_body(active, people)
+                if tracked:
+                    body = tracked
+                body_seen = tracked is not None
+            if face and (not body_seen or associated_body(face,[body]) is not None):
+                active = face
+            if body_seen or face:
+                missing = None
                 update('present')
             else:
-                # A background face does not keep a departed visitor latched.
-                # Require sustained evidence before switching to a different box.
                 if missing is None or now-last > .6:
                     missing = now
-                    replacement = None
-                if target is None:
-                    replacement = replacing_since = None
-                else:
-                    if replacement is None or not replacement.tracks(target):
-                        replacing_since = now
-                    replacement = target
                 elapsed = now-missing
-                if elapsed >= timeout or (replacement and now-replacing_since >= 1.2):
+                if elapsed >= timeout:
                     gate.reset()
-                    active = missing = replacement = replacing_since = None
+                    active = body = missing = None
                     update('cleared' if args.clear_after else 'departed')
-                elif replacement and elapsed >= .35:
-                    update('hidden')
+                elif elapsed < .55:
+                    update('present')
                 else:
                     update('absent' if args.clear_after else 'hidden')
             if monitor:
                 monitor(None, now-missing if missing is not None else 0, len(faces))
             last = now
             continue
+        target,phase = primary(faces,frame.shape)
         if monitor:
             monitor(None, 0, len(faces))
         if target is None:
+            if (phase != 'multiple' and gate.last_seen is not None and
+                    now - gate.last_seen <= .14 and samples):
+                # Do not append a bad frame or lose a good burst over a blink.
+                update('steady')
+                continue
             samples.clear()
             gate.reset()
             update(phase)
@@ -143,5 +188,8 @@ def follow_foreground(args, stop, update, tracker):
         image = jpeg(max(samples,key=lambda item:item[0])[1])
         samples.clear()
         active, last = target, now
+        body = associated_body(active, bodies.detect(frame))
+        body_seen = body is not None
+        next_body = now + .10
         update('selected',[image],round(gate.dwell_elapsed*1000),now-gate.dwell_elapsed)
         del image

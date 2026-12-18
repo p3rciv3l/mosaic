@@ -111,6 +111,7 @@ class WirelessVisit:
         self.progress = {}
         self.left = False
         self.painted = None
+        self.last_visit = None
         self.ready = False
         self.submissions = 0
         self.last_outcome = ''
@@ -211,6 +212,40 @@ class WirelessVisit:
             self.submissions += 1
             print(f'Visit {self.submissions} · one fresh selection approved by verbal consent.', flush=True)
 
+    def display_view(self, run):
+        """Keep transport interruptions separate from browser cancellation."""
+        app = self.app
+        if run and run.id != self.last_visit:
+            self.last_visit = run.id
+            self.last_outcome = ''
+            self.painted = None
+        view = run.screen() if run else app.idle()
+        if run and self.progress.get('reason') == 'handoff':
+            view = dict(phase='handoff', visit=run.id)
+        view['mode'] = app.args.mode
+        status = view.get('phase', 'Connected')
+        if view.get('name'):
+            if run.painted_ms is None:
+                status = 'sending'
+            else:
+                status = 'revealed' if app.args.live else 'Fictional reveal'
+                self.last_outcome = status
+        elif status in ('blocked', 'no_match'):
+            self.last_outcome = status
+        elif not run and self.last_visit and not self.last_outcome:
+            self.last_outcome = 'not_shown'
+        if status == 'wait_clear' and self.last_outcome in ('blocked', 'no_match', 'not_shown'):
+            status = self.last_outcome
+        if status == 'browser' and run:
+            if 'reportRequested' in run.timings:
+                status = 'report_pending'
+            elif 'searchStarted' in run.timings:
+                status = 'searching'
+            elif 'fileSelected' in run.timings:
+                status = 'uploaded'
+        self.status = status
+        return view
+
     async def run(self):
         app = self.app
         previous, heartbeat = None, 0
@@ -250,14 +285,7 @@ class WirelessVisit:
                 run = app.current
                 if run and app.args.live:
                     self.submit(run, now)
-                view = run.screen() if run else app.idle()
-                view['mode'] = app.args.mode
-                if view.get('name'):
-                    self.status = 'revealed' if app.args.live else 'Fictional reveal'
-                else:
-                    self.status = view.get('phase', 'Connected')
-                if self.status in ('blocked', 'no_match', 'revealed'):
-                    self.last_outcome = self.status
+                view = self.display_view(run)
                 if self.status != 'wait_clear':
                     self.left = False
             if previous != view or now >= heartbeat:

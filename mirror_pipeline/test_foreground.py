@@ -17,7 +17,7 @@ OTHER = dict(x=.01, y=.18, w=.27, h=.27, frontal=True)
 
 
 class ForegroundTests(unittest.TestCase):
-    def stream(self, boxes):
+    def stream(self, boxes, bodies=()):
         stop = threading.Event()
         frame = np.random.default_rng(1).integers(80, 170, (500, 500, 3), dtype=np.uint8)
         frame[85:160,410:485] = (0, 0, 255)
@@ -34,7 +34,9 @@ class ForegroundTests(unittest.TestCase):
                                fps=30, upload_count=1)
         log = []
         with (patch('mirror_live.FaceDetector') as tracker,
+              patch('mirror_foreground.PersonDetector') as detector,
               patch('mirror_live.time.monotonic', return_value=0, create=True)):
+            detector.return_value.detect.return_value = list(bodies)
             follow(args, stop, lambda *event: log.append(event))
         return log
 
@@ -60,8 +62,45 @@ class ForegroundTests(unittest.TestCase):
         self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')],
                          ['selected','cleared','selected'])
 
-    def test_direct_handoff_requires_a_distinct_stable_new_face(self):
+    def test_different_face_cannot_steal_current_visit(self):
         left, right = dict(MAIN,x=.12), dict(MAIN,x=.56)
         events = self.stream([[left]]*15 + [[right]]*5 + [[left]]*12 + [[right]]*60)
-        self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')],
-                         ['selected','cleared','selected'])
+        self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')], ['selected'])
+
+    def test_other_face_while_participant_turns_for_20_seconds(self):
+        from mirror_presence import Person
+        left, right = dict(MAIN,x=.12), dict(MAIN,x=.56)
+        events = self.stream([[left]]*15 + [[right]]*600 + [[left]]*16,
+                             [Person(.02,.12,.55,.87), Person(.55,.14,.45,.84)])
+        self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')], ['selected'])
+
+    def test_torso_can_move_sideways_even_when_head_is_out_of_view(self):
+        from mirror_presence import Person
+        from mirror_foreground import follow_body
+        body = Person(.14,.1,.44,.8)
+        for i in range(8):
+            current = Person(.14+i*.06,.18,.45,.82)
+            match = follow_body(body,[current, Person(.02,.1,.1,.2)])
+            self.assertEqual(match,current)
+            body = match
+
+    def test_looking_away_during_search_does_not_repeat_or_end_the_visit(self):
+        from mirror_presence import Person
+        events = self.stream([[MAIN]]*16 + [[]]*360 + [[MAIN]]*16,
+                             [Person(.12,.16,.75,.82)])
+        self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')], ['selected'])
+
+    def test_a_bystander_cannot_hold_the_departed_visit(self):
+        from mirror_presence import Person
+        events = self.stream([[MAIN]]*16 + [[]]*330, [Person(.77,.12,.22,.8)])
+        self.assertIn('cleared', [e[0] for e in events])
+
+    def test_restless_participant_can_turn_bob_lean_and_look_back(self):
+        frames = [[dict(MAIN,x=.28 if i%2 else .36)] if i%5 else [] for i in range(40)]
+        frames += [[dict(MAIN, frontal=False),SIDE]]*35 + [[]]*45
+        close = dict(x=.16,y=.1,w=.67,h=.67,frontal=True)
+        frames += [[close,SIDE]]*72 + [[MAIN]]*60
+        events = self.stream(frames)
+        self.assertIn('selected', [e[0] for e in events[:40]])
+        self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared','interrupted')],
+                         ['selected'])

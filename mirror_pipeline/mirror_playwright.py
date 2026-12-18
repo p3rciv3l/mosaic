@@ -294,6 +294,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
         field.set_input_files(str(photo), timeout=3500)
         mark('fileSelected')
         deadline = time.monotonic() + timeout
+        observe_at = time.monotonic() + 5
         waiting = 'Start Search'
         while time.monotonic() < deadline:
             guard()
@@ -302,6 +303,11 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 continue
             if unchecked.count():
                 return result('terms')
+            if time.monotonic() >= observe_at:
+                observe_at = time.monotonic()+15
+                print(f'Waiting for {waiting}. Dialogs {modal.count()}, '
+                      f'active start controls {start.count()}, results headings {best.count()}, '
+                      f'report controls {generate.count()}.', flush=True)
             if downloads:
                 if not generated:
                     raise JobError('Unexpected download before report request.')

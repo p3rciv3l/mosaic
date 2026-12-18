@@ -40,6 +40,30 @@ class WirelessTests(unittest.TestCase):
 
 
 class PeerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_display_claim_only_after_paint_and_no_success_on_interruption(self):
+        with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
+            receiver = WirelessVisit()
+        self.addAsyncCleanup(receiver.close)
+        run = Visit(demo=True)
+        run.name = 'Mara Vale'
+        receiver.display_view(run)
+        self.assertEqual(receiver.status, 'sending')
+        receiver.monitor('handoff', .7, 1)
+        self.assertNotIn('name',receiver.display_view(run))
+        self.assertFalse(run.cancel.is_set())
+        self.assertFalse(run.hidden)
+        receiver.monitor(None, 0, 1)
+        run.painted_ms = 506
+        receiver.display_view(run)
+        self.assertEqual(receiver.status, 'Fictional reveal')
+        other = Visit(demo=True)
+        other.status('blocked')
+        receiver.display_view(other)
+        receiver.app.camera_phase = 'wait_clear'
+        receiver.display_view(None)
+        self.assertEqual(receiver.status, 'blocked')
+        self.assertIsNone(receiver.painted)
+
     async def test_fictional_reveal_paint_and_disconnect_across_real_webrtc(self):
         class Pattern(VideoStreamTrack):
             async def recv(self):
@@ -67,7 +91,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                 revealed.set()
 
         task = None
-        with patch('mirror_live.FaceDetector') as faces:
+        with patch('mirror_live.FaceDetector') as faces, patch('mirror_foreground.PersonDetector'):
             faces.return_value.rectangles.return_value = [dict(x=.1, y=.1, w=.6, h=.6)]
             try:
                 await sender.setLocalDescription(await sender.createOffer())
