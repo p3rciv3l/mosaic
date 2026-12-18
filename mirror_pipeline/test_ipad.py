@@ -325,8 +325,11 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                         run = app.current
                         recorded.append(run.id)
                         self.assertEqual(app.attempt, i)
+                        self.assertEqual(receiver.diagnostics()['attempt'], max(1, i-1))
                         self.assertFalse(receiver.retry.is_set())
                         receiver.submit(run, time.monotonic())
+                        receiver.display_view(run)
+                        self.assertEqual(receiver.diagnostics()['attempt'], i)
                         self.assertEqual(run.phase, 'intake')
                         run.status('browser')
                         run.scratch = tempfile.TemporaryDirectory(dir=folder)

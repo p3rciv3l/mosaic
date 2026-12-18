@@ -321,3 +321,50 @@ test('disconnect always stops camera and peer even if the stop message fails',()
   assert.equal(node('#window-controls').hidden,true);
   assert.equal(node('#setup').hidden,false);
 });
+
+test('Mac review expires each image, clears on hide and ignores a late refresh',async()=>{
+  const html=readFileSync(new URL('./static/wireless.html',import.meta.url),'utf8');
+  const reviewScript=html.split('<script>').at(-1).split('</script>')[0];
+  const nodes=new Map(),events={},revoked=[],timers=new Map();
+  const el=id=>{
+    if(!nodes.has(id))nodes.set(id,{children:[],get childElementCount(){return this.children.length},
+      append(item){this.children.push(item)}});
+    return nodes.get(id);
+  };
+  const document={hidden:false,addEventListener(name,fn){events[name]=fn},
+    createElement(){return {append(image){this.image=image},querySelector(){return this.image},
+      removeAttribute(key){delete this[key]},remove(){const photos=el('photos');photos.children=photos.children.filter(x=>x!==this)}}}};
+  const rows=[1,2].map(attempt=>({visit:1,attempt,at:attempt*1000,expires:120000+attempt*1000,jpeg:btoa('sample')}));
+  let pending,requests=0,urls=0;
+  const context=createContext({document,el,atob,Blob,addEventListener(name,fn){events[name]=fn},
+    setTimeout(fn,ms){timers.set(ms,fn);return ms},clearTimeout(ms){timers.delete(ms)},
+    URL:{createObjectURL(){return 'blob:'+ ++urls},revokeObjectURL(url){revoked.push(url)}},
+    fetch(path,opts){
+      requests++;
+      assert.equal(path,'/uploads');
+      assert.equal(opts.method,'POST');
+      assert.equal(opts.cache,'no-store');
+      return new Promise(done=>{pending=()=>done({ok:true,json:async()=>rows})});
+    }});
+  runInContext('Date.now=()=>120500;'+reviewScript,context);
+  assert.equal(requests,0);
+  const review=el('uploads'),photos=el('photos');
+  review.open=true;
+  const opening=review.ontoggle();
+  pending();await opening;
+  assert.equal(photos.childElementCount,2);
+  timers.get(500)();
+  assert.equal(photos.childElementCount,1);
+  assert.deepEqual(revoked,['blob:1']);
+  document.hidden=true;
+  events.visibilitychange();
+  assert.equal(review.open,false);
+  assert.equal(photos.childElementCount,0);
+  assert.deepEqual(revoked,['blob:1','blob:2']);
+  document.hidden=false;
+  review.open=true;
+  const late=review.ontoggle();
+  events.pagehide();
+  pending();await late;
+  assert.equal(photos.childElementCount,0);
+});

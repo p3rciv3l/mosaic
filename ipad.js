@@ -61,7 +61,7 @@ function showCamera(show){
 toggle.onclick=()=>showCamera(!document.body.classList.contains('preview'));
 const next=$('#next'), label=$('#next span'), cancel=$('#cancel'), error=$('#error');
 const initial=$('#info').textContent;
-const liveNotice='Get verbal consent before entry. Each visit can send up to four photos to PimEyes and display a name and public findings, including on return. Matches can be wrong.';
+const liveNotice='Get verbal consent before entry. Each visit can send up to four photos to PimEyes and display a name and public findings, including on return. The operator can review each upload on the Mac for 2 minutes. Matches can be wrong.';
 const startLabels={'live':'Start live','camera-demo':'Start rehearsal','local':'Start diagnostics'};
 const full=()=>document.fullscreenElement||document.webkitFullscreenElement||navigator.standalone||
   matchMedia('(display-mode: standalone)').matches;

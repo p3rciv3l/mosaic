@@ -24,6 +24,13 @@ to research. Closing the iPad tab ends that visit. Leave the Mac running
 and scan its new QR code to reconnect with the same Chrome attachment.
 Use Ctrl+C in the original Terminal or `mosaic stop` to end the session.
 
+In either live mode, open **Recent uploads** on the [Mac dashboard](http://127.0.0.1:8879/)
+to inspect the exact JPEGs selected in Chrome. Click **Refresh** to see later
+attempts. Each photo expires two minutes after selection, including no-match
+attempts. The review copies stay in Mac memory across iPad reconnects and are
+cleared on shutdown. The panel closes when you switch tabs. This timer applies
+only to local review copies. PimEyes controls its own retention.
+
 | Command | Use |
 | --- | --- |
 | `mosaic` | Live installation with the camera preview and test messages hidden |
@@ -74,6 +81,7 @@ from `mirror_pipeline/` instead of the launcher. [Engineering notes](mirror_pipe
 **Obtain verbal consent before anyone enters camera view.** Explain that the
 system can send up to four photos per visit to PimEyes, research public sources and
 display the name and findings, including on return during this session.
+Explain that the operator can review each upload on the Mac for two minutes.
 Matches can be wrong. Reports and external service records can persist.
 The software cannot check consent or distinguish namesakes.
 

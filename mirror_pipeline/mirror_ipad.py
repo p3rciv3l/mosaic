@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 from contextlib import suppress
+from functools import partial
 import hashlib
 import ipaddress
 import json
@@ -26,7 +27,7 @@ from mirror_reveal import MAX_ATTEMPTS, Installation, background, retry_remainin
 from reveal_codex import JobError
 from mirror_terminal import Console, log
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=11'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=12'
 START_DELAY = 10
 LINK_TIMEOUT = 30
 PORT = 8879
@@ -57,6 +58,7 @@ def check_setup():
     log('CHECK', f'Testing visits, PDF parsing and {args.workers}-worker research with local fixtures.')
     checks = unittest.defaultTestLoader.loadTestsFromNames([
         'test_terminal',
+        'test_uploads',
         'test_ipad.PeerTests.test_live_start_waits_ten_seconds_discards_setup_video_and_keeps_pinging',
         'test_ipad.PeerTests.test_wifi_gaps_pause_then_recover_or_timeout_at_thirty_seconds',
         'test_ipad.PeerTests.test_retry_waits_at_least_five_seconds_after_confirmed_failure',
@@ -107,6 +109,49 @@ def unseal(code, text, kind):
     return cipher(code).decrypt(raw[:12], raw[12:], kind).decode()
 
 
+class RecentUploads:
+    """Short-lived copies of the verified JPEGs selected in regular Chrome."""
+    lifetime = 120
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rows = []
+        self.closed = False
+
+    def add(self, visit, attempt, photo, hashes):
+        try:
+            jpeg = photo.read_bytes()
+        except OSError:
+            log('REVIEW', 'Photo unavailable after selection.')
+            return
+        if not jpeg.startswith(b'\xff\xd8\xff') or hashes != [hashlib.sha256(jpeg).hexdigest()]:
+            log('REVIEW', 'Skipped an unverified photo.')
+            return
+        with self.lock:
+            if self.closed:
+                return
+            at = int(time.time() * 1000)
+            self.rows.append((time.monotonic() + self.lifetime, dict(
+                visit=visit, attempt=attempt, at=at, expires=at+self.lifetime*1000, jpeg=jpeg)))
+        log('REVIEW', f'Visit {visit} · attempt {attempt} available under Recent uploads for 2 min.')
+
+    def expire(self):
+        with self.lock:
+            now, wall = time.monotonic(), time.time()*1000
+            self.rows[:] = [(until, row) for until, row in self.rows if until > now and row['expires'] > wall]
+
+    def snapshot(self):
+        self.expire()
+        with self.lock:
+            return [dict(row, jpeg=base64.b64encode(row['jpeg']).decode('ascii'))
+                    for _, row in reversed(self.rows)]
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.rows.clear()
+
+
 class WirelessFrames:
     """One slot between the asynchronous decoder and the blocking detector."""
 
@@ -149,9 +194,11 @@ class WirelessFrames:
 class WirelessVisit:
     """One peer, camera and display owner per pairing."""
 
-    def __init__(self, diagnostic=False, live_app=None, preview=False):
+    def __init__(self, diagnostic=False, live_app=None, preview=False, uploads=None):
         self.preview = preview
+        self.uploads = uploads
         self.visit_count = 0
+        self.display_attempt = 1
         self.app = live_app or Installation(settings(
             ['--source', 'ipad'] + (['--select-only'] if diagnostic else [])))
         args = self.app.args
@@ -320,6 +367,9 @@ class WirelessVisit:
                     or now - app.last_frame > .6 or now - run.started > 2):
                 app.end(run)
                 return
+            if self.uploads:
+                number = self.visit_count + int(app.attempt == 1)
+                run.on_upload = partial(self.uploads.add, number, app.attempt)
             app.start(dict(id=run.id, agreed=True, chrome=True), display=self.display,
                       prearranged=True)
             self.submissions += 1
@@ -330,6 +380,9 @@ class WirelessVisit:
     def display_view(self, run):
         """Keep transport interruptions separate from browser cancellation."""
         app = self.app
+        # The camera thread can advance the attempt before this display poll.
+        # Publish the number and its timings together.
+        self.display_attempt = app.attempt
         self.remaining = 0
         if run:
             if run.id != self.last_visit:
@@ -386,7 +439,7 @@ class WirelessVisit:
         return view
 
     def diagnostics(self):
-        return dict(status=self.status, attempt=self.app.attempt, limit=MAX_ATTEMPTS,
+        return dict(status=self.status, attempt=self.display_attempt, limit=MAX_ATTEMPTS,
                     visits=self.visit_count, retryReason=self.retry_reason,
                     remaining=self.remaining, restored=self.restored,
                     clearAfter=self.app.args.clear_after or self.app.args.capture.leave,
@@ -518,6 +571,7 @@ class Station:
         self.site = f'{SITE}&mode={mode}' + ('&preview=1' if preview else '')
         self.diagnostic = diagnostic
         self.live_app = live_app
+        self.uploads = RecentUploads() if live_app else None
         self.last_disconnect = ''
         self.finished = asyncio.Event()
         self.visit = self.task = None
@@ -543,7 +597,7 @@ class Station:
             offer = unseal(code, raw, b'offer')
         except (ValueError, InvalidTag):
             raise web.HTTPForbidden() from None
-        visit = self.visit = WirelessVisit(self.diagnostic, self.live_app, self.preview)
+        visit = self.visit = WirelessVisit(self.diagnostic, self.live_app, self.preview, self.uploads)
         self.rotate()  # an old offer cannot be replayed, even after a disconnect
         try:
             answer = await asyncio.wait_for(visit.answer(offer), 12)
@@ -582,6 +636,8 @@ class Station:
 
     async def shutdown(self, app):
         self.finished.set()
+        if self.uploads:
+            self.uploads.close()
         if self.visit:
             self.visit.done.set()
         if self.task:
@@ -592,9 +648,15 @@ class Station:
             raise web.HTTPForbidden()
         if not self.visit and time.monotonic() >= self.expiry:
             self.rotate()
+        if request.path == '/uploads':
+            if (not self.uploads or request.method != 'POST' or
+                    request.headers.get('Origin') != f'http://127.0.0.1:{PORT}'):
+                raise web.HTTPForbidden()
+            return web.json_response(self.uploads.snapshot())
         if request.path == '/':
             html = (STATIC / 'wireless.html').read_text()
             if self.live_app:
+                html = html.replace('<details id="uploads" hidden>', '<details id="uploads">')
                 html = html.replace('Wireless rehearsal', 'Live visits').replace(
                     'Fictional results only.', 'Verbal consent before entry. Up to four automatic searches per visit.')
             return web.Response(text=html, content_type='text/html')
@@ -654,6 +716,8 @@ async def serve(host, diagnostic, launch, live_app=None, preview=False):
     for path in ('/', '/qr', '/status'):
         local.router.add_get(path, station.operator)
     lan = web.Application(middlewares=[no_cache], client_max_size=32768)
+    if live_app:
+        local.router.add_post('/uploads', station.operator)
     lan.router.add_get('/pair', station.pairing)
     lan.router.add_post('/pair', station.pairing)
     lan.on_shutdown.append(station.shutdown)
@@ -670,6 +734,8 @@ async def serve(host, diagnostic, launch, live_app=None, preview=False):
             subprocess.run(['open', '-a', 'Google Chrome', url], check=True)
         console = Console()
         while not station.finished.is_set():
+            if station.uploads:
+                station.uploads.expire()
             console.update(station.status(), time.monotonic())
             try:
                 await asyncio.wait_for(station.finished.wait(), timeout=.2)
@@ -714,6 +780,7 @@ if __name__ == '__main__':
             live = Installation(settings(['--source', 'ipad', '--live', '--playwright']))
             log('LIVE', 'Obtain verbal consent before anyone enters view. '
                 'Allow the connection in regular Chrome if prompted.')
+            log('REVIEW', 'Tell visitors that each upload can be reviewed on this Mac for 2 minutes.')
             log('CHROME', 'Connecting to signed-in Chrome and checking PimEyes…')
             live.session.prepare(live.shutdown)
             log('CHROME', 'PimEyes ready. Keep Chrome and Terminal open. '

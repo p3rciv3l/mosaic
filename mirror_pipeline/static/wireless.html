@@ -17,6 +17,16 @@ p{color:#bbb;max-width:30ch;margin:1.4em 0 0}
 a{color:white;text-underline-offset:.18em}
 footer{border-top:1px solid #414141;padding-top:18px;color:#bbb;font-size:15px}
 code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:white;letter-spacing:.03em;margin-top:14px;user-select:all}
+#uploads{padding:16px 0;border-top:1px solid #414141}
+#uploads summary{cursor:pointer;font-weight:600}
+#uploads button{font:inherit;cursor:pointer;padding:5px 12px;margin-right:12px;border:0;border-radius:5px}
+#uploads p{max-width:none;font-size:15px;margin:14px 0}
+#photos{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:20px}
+#photos figure{margin:0}
+#photos img{display:block;aspect-ratio:auto;max-height:75vh;object-fit:contain;background:#111;cursor:zoom-in}
+#photos .large{grid-column:1/-1}
+#photos .large img{cursor:zoom-out}
+#photos figcaption{font:14px/1.5 ui-monospace,monospace;padding:6px 0}
 [hidden]{display:none}
 @media(max-width:680px){section{grid-template-columns:1fr;margin:4vh 0}img{max-width:280px;grid-row:1}p{max-width:100%}}
 </style>
@@ -33,6 +43,12 @@ code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:wh
   <small id="resolution"></small><p id="help"></p>
   <p id="timings" hidden></p><p id="counts"></p>
 </div></section>
+<details id="uploads" hidden>
+  <summary>Recent uploads</summary>
+  <p><button id="refresh" type="button">Refresh</button>Exact files selected in Chrome. Each expires after 2 minutes. Click a photo to enlarge.</p>
+  <p id="reviewStatus" role="status"></p>
+  <div id="photos"></div>
+</details>
 <footer id="footer">Fictional results only. Keep Terminal open. Press Control-C there to stop.</footer>
 </main>
 <script>
@@ -121,9 +137,63 @@ async function update(){
   }catch{
     el('live').hidden=el('pair').hidden=true;
     footer.textContent='Waiting for the Mac receiver to reconnect…';
+    closeReview();
     last=when=0;
   }finally{setTimeout(update,1000)}
 }
 update();
+</script>
+<script>
+const review=el('uploads'), photos=el('photos'), reviewStatus=el('reviewStatus');
+let reviewVersion=0;
+function removePhoto(figure){
+  clearTimeout(figure.timer);
+  const image=figure.querySelector('img');
+  URL.revokeObjectURL(image.src);
+  image.removeAttribute('src');
+  figure.remove();
+  if(!photos.childElementCount)reviewStatus.textContent='No uploads from the last 2 minutes.';
+}
+function clearReview(){
+  reviewVersion++;
+  for(const figure of [...photos.children])removePhoto(figure);
+  reviewStatus.textContent='';
+}
+function closeReview(){
+  review.open=false;
+  clearReview();
+}
+function showPhoto({jpeg,visit,attempt,at,expires}){
+  if(expires<=Date.now())return;
+  const figure=document.createElement('figure'), image=document.createElement('img');
+  const caption=document.createElement('figcaption');
+  const bytes=Uint8Array.from(atob(jpeg),c=>c.charCodeAt(0));
+  image.src=URL.createObjectURL(new Blob([bytes],{type:'image/jpeg'}));
+  image.alt='Visit '+visit+' · Attempt '+attempt;
+  image.onclick=()=>figure.classList.toggle('large');
+  caption.textContent=new Date(at).toLocaleTimeString()+' · '+image.alt;
+  figure.append(image,caption);
+  photos.append(figure);
+  figure.timer=setTimeout(()=>removePhoto(figure),Math.max(0,expires-Date.now()));
+}
+async function loadReview(){
+  clearReview();
+  if(!review.open||review.hidden||document.hidden)return;
+  const version=reviewVersion;
+  reviewStatus.textContent='Loading recent uploads…';
+  try{
+    const response=await fetch('/uploads',{method:'POST',cache:'no-store'});
+    if(!response.ok)throw Error();
+    const rows=await response.json();
+    if(version!==reviewVersion||!review.open||document.hidden)return;
+    for(const row of rows)showPhoto(row);
+    reviewStatus.textContent=photos.childElementCount?'':'No uploads from the last 2 minutes.';
+  }catch{
+    if(version===reviewVersion)reviewStatus.textContent='Review unavailable. Check the receiver in Terminal.';
+  }
+}
+review.ontoggle=el('refresh').onclick=loadReview;
+addEventListener('pagehide',closeReview);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)closeReview()});
 </script>
 </html>

@@ -15,6 +15,7 @@ from playwright.sync_api import Error, TimeoutError as PlaywrightTimeout, sync_p
 
 from mirror_download import completed_pdf
 from mirror_queue import sha256_image
+from mirror_terminal import log
 from reveal_codex import JobError
 from reveal_sources import MAX_REPORT
 
@@ -166,10 +167,13 @@ def access_prompts(page):
 
 def check_access(login, verification, error):
     if error.count():
+        log('PIMEYES', 'Site reported an unexpected error.')
         raise JobError('Site reported an error. No retry.')
     if login.count():
+        log('PIMEYES', 'Sign-in required.')
         raise JobError('Sign in to the connected Chrome window first.')
     if verification.count():
+        log('PIMEYES', 'Human verification required.')
         raise JobError('Verification required. Visit stopped.')
 
 
@@ -287,6 +291,27 @@ def empty_report_since(page, since, now):
     return now if since is None else since
 
 
+def select_file(run, photo, field, chooser):
+    """Notify the local operator only after Chrome accepts this exact file."""
+    if chooser:
+        chooser.set_files(str(photo), timeout=3500)
+    else:
+        field.set_input_files(str(photo), timeout=3500)
+    review = getattr(run, 'on_upload', None)
+    if review:
+        review(photo, run.hashes)
+
+
+def log_notice(locator, pattern, fallback):
+    """Only echo a known, whole UI message. Never log URLs or result text."""
+    for raw in locator.all_inner_texts():
+        text = ' '.join(raw.split())
+        if pattern.fullmatch(text):
+            log('PIMEYES', f'Displayed “{text}”')
+            return
+    log('PIMEYES', fallback)
+
+
 def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
     """One attempt. A timeout or an uncertain result never replays the file or search."""
     def guard():
@@ -297,7 +322,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
         if key not in run.timings:
             elapsed = (time.monotonic() if at is None else at) - run.started
             run.timings[key] = round(elapsed, 4)
-            print(f'Playwright {key} at {elapsed:.3f} s', flush=True)
+            log('PIMEYES', f'Playwright {key} at +{elapsed:.3f} s')
 
     guard()
     login, verification, error = access_prompts(page)
@@ -326,9 +351,27 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
         r'^best(?: match(?:es)?| results)?(?:\s*\(\d+\))?$', re.I)).filter(visible=True)
     blockers = login.or_(verification).or_(error).or_(unchecked)
     if unchecked.count():
+        log('PIMEYES', 'Unchecked terms before photo selection. Stopped.')
         return result('terms')
     downloads = []
     started = generated = form_submitted = clicked = False
+    busy = page.locator('[aria-busy=true]:visible, [role=progressbar]:visible')
+    last_state = None
+    observe_at = repeat_at = 0
+
+    def observe(force=False):
+        nonlocal last_state, observe_at, repeat_at
+        now = time.monotonic()
+        if not force and now < observe_at:
+            return
+        observe_at = now + .5
+        state = (waiting, modal.count(), busy.count(), start.count(), best.count(), generate.count())
+        if state != last_state or force or now >= repeat_at:
+            last_state, repeat_at = state, now+15
+            stage, dialogs, loading, starts, headings, reports = state
+            log('PIMEYES', f'+{now-run.started:.2f} s · waiting for {stage} · dialogs {dialogs} · '
+                f'loading indicators {loading} · start buttons {starts} · '
+                f'best match headings {headings} · enabled report controls {reports}')
 
     def received(item):
         downloads.append(item)
@@ -361,14 +404,10 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 raise JobError('Visit frame changed while opening the picker.')
             guard()
         mark('browserReady')
-        if chooser:
-            chooser.set_files(str(photo), timeout=3500)
-        else:
-            field.set_input_files(str(photo), timeout=3500)
+        select_file(run, photo, field, chooser)
         mark('fileSelected')
         deadline = time.monotonic() + timeout
         start_deadline = min(deadline, time.monotonic() + SEARCH_START_TIMEOUT)
-        observe_at = time.monotonic() + 5
         empty_since = None
         waiting = 'Start Search'
         while time.monotonic() < (deadline if started else start_deadline):
@@ -377,12 +416,9 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
             if decline_cookies(page, validate):
                 continue
             if unchecked.count():
+                log('PIMEYES', 'Unchecked terms. Stopped without accepting.')
                 return result('terms')
-            if time.monotonic() >= observe_at:
-                observe_at = time.monotonic()+15
-                print(f'Waiting for {waiting}. Dialogs {modal.count()}, '
-                      f'active start controls {start.count()}, results headings {best.count()}, '
-                      f'report controls {generate.count()}.', flush=True)
+            observe()
             if downloads:
                 if not generated:
                     raise JobError('Unexpected download before report request.')
@@ -397,6 +433,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 target = control(modal, r'^start search$', active=True) if dialogs else start
                 if rejected.count() and not target.count() and not generate.count() and not best.count():
                     # Standard search was disabled. Do not select Deep Search.
+                    log_notice(rejected, POOR_QUALITY, 'Standard search rejected the photo for quality.')
                     return result('poor_quality')
                 if unique(target, 'Start Search'):
                     guard()
@@ -404,9 +441,14 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                     target.click(timeout=3000)
                     started = True
                     mark('searchStarted', submitted)
+                    waiting = 'visible results'
+                    observe_at = 0
                     blockers = blockers.or_(empty)
                     continue
             elif empty.count():
+                mark('noResultsNotice')
+                log_notice(empty, NO_RESULTS, 'No-results notice detected.')
+                observe(force=True)
                 return result('no_match')
             elif not generated:
                 waiting, target = 'visible results', best
@@ -418,6 +460,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                         empty_since = empty_report_since(page, empty_since, now)
                         if empty_since is not None and now - empty_since >= 5 and not generate.count():
                             mark('zeroMatches')
+                            log('PIMEYES', 'Report unavailable. Zero best matches for at least 5 s.')
                             return result('no_match')
                     else:
                         empty_since = None

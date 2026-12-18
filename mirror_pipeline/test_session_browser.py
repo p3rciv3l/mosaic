@@ -13,6 +13,17 @@ from reveal_research import Visit
 
 
 class SessionBrowserTests(unittest.TestCase):
+    def test_site_log_allows_only_recognized_notices(self):
+        locator = Mock()
+        with patch.object(driver,'log') as log:
+            locator.all_inner_texts.return_value = ['https://private.invalid', 'We haven’t found any results with your face.']
+            driver.log_notice(locator,driver.NO_RESULTS,'No match.')
+            log.assert_called_once_with('PIMEYES','Displayed “We haven’t found any results with your face.”')
+            locator.all_inner_texts.return_value = ['No matches found. Private Name']
+            driver.log_notice(locator,driver.NO_RESULTS,'No match.')
+            log.assert_called_with('PIMEYES','No match.')
+            self.assertNotIn('private',str(log.call_args_list).lower())
+
     def test_zero_matches_needs_explicit_unavailable_report_and_no_active_load(self):
         page = Mock()
         notice = page.get_by_text.return_value.filter.return_value
