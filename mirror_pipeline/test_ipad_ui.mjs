@@ -7,7 +7,7 @@ import {webcrypto} from 'node:crypto';
 
 const script=readFileSync(new URL('../ipad.js',import.meta.url),'utf8');
 
-function shell(search='?preview=1',hash=''){
+function shell(search='?preview=1',hash='',options={}){
   const nodes=new Map(), events={}, classes=new Set();
   function node(key){
     if(!nodes.has(key))nodes.set(key,{
@@ -17,14 +17,14 @@ function shell(search='?preview=1',hash=''){
     });
     return nodes.get(key);
   }
-  const root={}, document={documentElement:root,body:node('body'),querySelector:node,
+  const root={}, document={documentElement:root,body:node('body'),querySelector:node,hidden:!!options.hidden,
     addEventListener(type,fn){events[type]=fn}};
   root.requestFullscreen=async()=>{document.fullscreenElement=root;events.fullscreenchange()};
   const sent=[],opened=[],requests=[];
-  const mediaDevices={getUserMedia:async opts=>{
+  const mediaDevices={getUserMedia:options.camera|| (async opts=>{
     requests.push(opts);
     return {getVideoTracks:()=>[{getSettings:()=>({})}],getTracks:()=>[]};
-  }};
+  })};
   class RTCPeerConnection {
     iceGatheringState='complete';
     addTransceiver(){}
@@ -41,7 +41,7 @@ function shell(search='?preview=1',hash=''){
     window:{addEventListener(type,fn){events[type]=fn},RTCPeerConnection,
       open(url){opened.push(url);return {close(){this.closed=true}}}},
     addEventListener(){},matchMedia:()=>({matches:false}),
-    URLSearchParams,TextEncoder,setTimeout,clearTimeout,clearInterval,
+    URLSearchParams,TextEncoder,setTimeout:options.timeout||setTimeout,clearTimeout,clearInterval,
     setInterval(fn){events.heartbeat=fn}});
   const run=code=>runInContext(code,vm);
   run(script);
@@ -50,12 +50,79 @@ function shell(search='?preview=1',hash=''){
 
 const qr='#'+'A'.repeat(24);
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+test('a pending camera request offers a tap to retry without losing the QR',async()=>{
+  const timers=[], requests=[];
+  const {run,node,opened}=shell('?v=11&mode=live&preview=1',qr,{
+    camera:opts=>new Promise(resolve=>requests.push({opts,resolve})),
+    timeout(fn,ms){timers.push({fn,ms})}
+  });
+  assert.equal(node('h1').textContent,'Get ready');
+  assert.equal(node('#next span').textContent,'Opening camera…');
+  assert.equal(requests.length,1);
+  for(const {fn,ms} of timers.slice())if(ms<=8000)fn();
+  assert.equal(node('#next span').textContent,'Retry camera');
+  assert.equal(node('#next').disabled,false);
+  node('form').onsubmit({preventDefault(){}});
+  assert.equal(requests.length,2);
+  assert.equal(requests[1].opts.video.facingMode.ideal,'user');
+  assert.equal(requests[1].opts.video.width,undefined);
+  assert.equal(opened.length,0);
+  let stopped=false;
+  requests[0].resolve({getTracks:()=>[{stop(){stopped=true}}]});
+  await tick();
+  assert.ok(stopped);
+  assert.equal(run('current.requested'),'live');
+  requests[1].resolve({getVideoTracks:()=>[{getSettings:()=>({facingMode:'user'})}],getTracks:()=>[]});
+  for(let i=0;node('#next').disabled&&i<100;i++)await new Promise(resolve=>setTimeout(resolve,2));
+  assert.equal(node('#next span').textContent,'Start live');
+  assert.equal(opened.length,0);
+});
+test('QR waits until Safari is visible and only requests the camera once',async()=>{
+  const {requests,document,events,node}=shell('?mode=live',qr,{hidden:true});
+  assert.equal(requests.length,0);
+  document.hidden=false;
+  events.visibilitychange();
+  events.visibilitychange();
+  assert.equal(requests.length,1);
+  node('#cancel').onclick();
+  events.visibilitychange();
+  assert.equal(requests.length,1);
+});
+test('a rear camera is stopped before preview or pairing',async()=>{
+  let stopped=false;
+  const track={getSettings:()=>({facingMode:'environment'}),stop(){stopped=true}};
+  const {node,opened}=shell('?mode=live',qr,{
+    camera:async()=>({getVideoTracks:()=>[track],getTracks:()=>[track]})
+  });
+  await tick();
+  assert.equal(stopped,true);
+  assert.equal(node('video').srcObject,null);
+  assert.match(node('#error').textContent,/front camera/);
+  assert.equal(opened.length,0);
+});
+test('a stalled preview after camera permission releases the camera and offers restart',async()=>{
+  const timers=[];
+  let stopped=false;
+  const track={getSettings:()=>({}),stop(){stopped=true}};
+  const {node}=shell('?mode=live',qr,{
+    camera:async()=>({getVideoTracks:()=>[track],getTracks:()=>[track]}),
+    timeout(fn,ms){timers.push({fn,ms})}
+  });
+  node('video').play=()=>new Promise(()=>{});
+  await tick();
+  assert.equal(node('#next span').textContent,'Starting preview…');
+  for(const {fn} of timers)fn();
+  assert.ok(stopped);
+  assert.equal(node('#next').disabled,false);
+  assert.equal(node('#next span').textContent,'Start camera');
+  assert.match(node('#error').textContent,/preview/i);
+});
 async function scan(mode){
-  const ui=shell('?v=10&mode='+mode,qr);
+  const ui=shell('?v=11&mode='+mode,qr);
   const {run,node,requests,opened,location}=ui;
   assert.equal(requests.length,1);
   assert.equal(requests[0].audio,false);
-  assert.equal(requests[0].video.facingMode.exact,'user');
+  assert.equal(requests[0].video.facingMode.ideal,'user');
   assert.equal(location.hash,'');
   for(let i=0;node('#next').disabled&&i<100;i++)await new Promise(resolve=>setTimeout(resolve,2));
   assert.equal(node('#next').disabled,false);
@@ -239,6 +306,7 @@ test('a canceled camera request cannot close a new attempt',async()=>{
   assert.ok(second);
   assert.equal(run('current'),second);
   assert.equal(node('#error').hidden,true);
+  node('#cancel').onclick();
 });
 
 test('disconnect always stops camera and peer even if the stop message fails',()=>{
