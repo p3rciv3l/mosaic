@@ -3,8 +3,12 @@
 [Open Mosaic on the iPad](https://p3rciv3l.github.io/mosaic/) · [Preview without a camera](https://p3rciv3l.github.io/mosaic/mirror_pipeline/static/waterfall-preview.html)
 
 Mosaic pairs an iPad front camera with a Mac over Wi-Fi. The iPad draws the
-mirror while the Mac selects a steady frame. The wireless app only shows
-fictional results. It does not run a face search, save photos or use the microphone.
+mirror while the Mac selects a steady frame. No microphone is used.
+
+| Mac launcher | What happens after full screen starts |
+| --- | --- |
+| **Start Wireless.command** | Local rehearsal with fictional results. No photo upload or saved captures. |
+| **Start Wireless Live.command** | Staffed installation. One automatic PimEyes search per steady arrival, followed by public research. |
 
 ## Rehearse wirelessly
 
@@ -14,7 +18,8 @@ fictional results. It does not run a face search, save photos or use the microph
    open the iPad link above and type the Mac's code. Codes expire in 15 minutes.
 3. Tap **Start camera**, allow camera access, check framing, then tap **Connect**.
    A temporary tab exchanges encrypted connection details with the Mac and closes.
-   Keep the mirror tab in the foreground. The screen stays black between visits.
+   Tap **Enter full screen**. Keep the mirror tab in the foreground. The screen
+   stays black between visits. iPadOS can still show its camera privacy indicator.
 4. Stand alone in view, hold still, then step away for 10 seconds. The fictional
    text should clear and a fresh arrival should trigger a new selection.
    Close the iPad tab or press Control-C in Terminal to stop. Reconnect with a fresh code.
@@ -28,6 +33,30 @@ when both devices show the same Wi-Fi name. If needed, use a private Wi-Fi route
 
 For framing diagnostics run `uv run --locked python mirror_ipad.py --select-only --open`
 from `mirror_pipeline/` instead of the launcher. [Engineering notes](mirror_pipeline/README.md)
+
+## Run live wireless visits
+
+**Obtain verbal consent before anyone enters camera view.** Explain that the
+system sends their selected photo to PimEyes, researches public sources and
+displays the name and findings, including on return during this session.
+Matches can be wrong. Reports and external service records can persist.
+The software cannot check consent or distinguish namesakes.
+
+1. Stop any rehearsal. Keep regular visible Chrome signed into PimEyes with
+   remote debugging enabled on port 9222. Sign in to the Codex CLI.
+2. Open **Start Wireless Live.command**. Allow Chrome's connection prompt if
+   shown. Keep the dedicated search tab untouched. Scan the new QR from the
+   **Live visits** window. The Mac shows connection and visit status.
+3. In Safari tap **Start camera**, **Connect**, then **Start live · full screen**.
+   This arms the whole session. Keep the setup operator out of view. There is no
+   per-person button. Every fresh steady single-person arrival can start a real
+   search and consume account capacity.
+4. Keep one person in frame through the reveal. Between visitors, wait until the
+   Mac says **Ready** after 10 seconds continuously empty. A second person, a
+   sudden jump or a stalled stream can interrupt the visit. A blocked or uncertain
+   request is never automatically retried for that visit.
+5. Close the iPad tab or press Control-C in Terminal to end the session. Restart
+   the launcher for a new live pairing. Keep Chrome debugging enabled.
 
 ## Set up the Mac
 
@@ -53,7 +82,7 @@ The integrated reveal tolerates brief motion and clears after 10 continuous
 seconds away. Multiple people, a large jump or a failed feed can interrupt sooner.
 Detection cannot verify identity. Keep one person in view.
 
-## Run approved visits
+## Run local-camera visits with a switch
 
 Confirm consent to capture, search, public display and redisplay within this
 session. Use the signed-in, visible Chrome window with local debugging on

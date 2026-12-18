@@ -97,6 +97,16 @@ class SessionBrowserTests(unittest.TestCase):
         self.context.close.assert_not_called()
         self.assertEqual(self.other.mock_calls, [])
 
+    def test_regular_chrome_remote_debugging_toggle_with_no_http_discovery(self):
+        port = self.downloads / 'DevToolsActivePort'
+        path = '/devtools/browser/12345678-1234-1234-1234-1234567890ab'
+        port.write_text('9222\n' + path)
+        self.connect.side_effect = [driver.Error('Unexpected status 404'), self.browser]
+        with patch.object(driver, 'DEVTOOLS_PORT', port):
+            self.session.prepare(self.shutdown)
+        self.assertEqual(self.connect.call_args.args, ('ws://127.0.0.1:9222' + path,))
+        self.assertTrue(self.connect.call_args.kwargs['no_defaults'])
+
     def test_requires_exact_grant_and_bound_single_photo(self):
         self.session.prepare(self.shutdown)
         for key in ('chrome', 'publicReveal', 'search'):
@@ -219,6 +229,20 @@ class SessionBrowserTests(unittest.TestCase):
     def test_ambiguous_field_stops_before_upload(self):
         self.session.prepare(self.shutdown)
         self.field.count.return_value = 2
+        with self.assertRaises(JobError):
+            self.session.search(self.visit())
+        self.search.assert_not_called()
+
+    def test_empty_homepage_can_contain_a_start_button_beside_the_file_picker(self):
+        home = Mock()
+        home.count.return_value = 1
+        home.evaluate.return_value = True
+        other = Mock()
+        other.count.return_value = 0
+        driver.control.side_effect = lambda page, pattern: home if 'start search' in pattern else other
+        self.session.prepare(self.shutdown)
+        home.evaluate.assert_called_once()
+        home.evaluate.return_value = False
         with self.assertRaises(JobError):
             self.session.search(self.visit())
         self.search.assert_not_called()

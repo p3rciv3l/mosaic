@@ -24,6 +24,25 @@ FILE_INPUT = 'main input[type=file][accept*="image/jpeg"]:not([capture])'
 COOKIE_BANNER = '#CybotCookiebotDialog:visible'
 LOGIN = re.compile(r'^log in$', re.I)
 READ_LINK = Path(__file__).with_name('read_report_link.js').read_text(encoding='utf-8')
+DEVTOOLS_PORT = Path.home() / 'Library/Application Support/Google/Chrome/DevToolsActivePort'
+
+
+def connect_regular_chrome(engine):
+    """Support Chrome's remote debugging toggle as well as the normal CDP URL."""
+    connect = engine.chromium.connect_over_cdp
+    options = dict(is_local=True, no_defaults=True, timeout=30000)
+    try:
+        return connect('http://127.0.0.1:9222', **options)
+    except Error as exc:
+        if 'Unexpected status 404' not in str(exc):
+            raise
+    try:
+        port, path = DEVTOOLS_PORT.read_text().splitlines()
+    except (OSError, ValueError):
+        raise JobError('Open remote debugging in regular Chrome on port 9222.') from None
+    if port != '9222' or not re.fullmatch(r'/devtools/browser/[0-9a-f-]{36}', path):
+        raise JobError('Unexpected Chrome debugging endpoint.')
+    return connect('ws://127.0.0.1:9222' + path, **options)
 
 
 def open_chrome(engine, *, profile=None, accept_downloads=True):
@@ -86,6 +105,22 @@ def unique(locator, label):
     if count > 1:
         raise JobError(f'Ambiguous {label} controls. No retry.')
     return count == 1
+
+
+def homepage_start(page):
+    """The wide homepage has a picker CTA with the same label as the submit button."""
+    button = control(page, r'^start search$')
+    if not unique(button, 'homepage Start Search'):
+        return False
+    if not button.evaluate("""el => {
+        if (!el.matches('main button') || el.closest('dialog,[role=dialog],form') ||
+            document.querySelector('dialog[open],[role=dialog]:not([hidden])')) return false;
+        const box = el.parentElement?.parentElement?.parentElement;
+        const file = box?.querySelector('input[type=file]:not([capture])');
+        return !!file && !file.files.length && !box.querySelector('img[src^="blob:"]');
+    }"""):
+        raise JobError('Unexpected search control before upload.')
+    return True
 
 
 def check_visit(run, stop):
@@ -225,6 +260,10 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
     unchecked = page.locator('input[type=checkbox]:visible:not(:checked)').or_(
         modal.get_by_role('checkbox', checked=False))
     start = control(page, r'^start search$', active=True)
+    if homepage_start(page):
+        # Never click the original upload invitation while waiting for a new
+        # dialog. A separate active control must appear after file selection.
+        start = start.and_(page.locator(':not(main *)'))
     generate = control(page, r'^generate report$', active=True)
     create = control(page, r'^create report$', active=True)
     download = control(page, r'^(?:pdf|download(?: (?:the )?(?:pdf|report|pdf report|report pdf))?)$',
@@ -459,8 +498,7 @@ class SessionBrowser:
     def _open(self):
         self.engine = sync_playwright().start()
         # Leave Chrome's normal download and display preferences alone.
-        self.browser = self.engine.chromium.connect_over_cdp(
-            'http://127.0.0.1:9222', is_local=True, no_defaults=True, timeout=10000)
+        self.browser = connect_regular_chrome(self.engine)
         self._active()
         contexts = self.browser.contexts
         if len(contexts) != 1:
@@ -496,8 +534,9 @@ class SessionBrowser:
         check_access(login, verification, error)
         trusted(page)
         if (page.url.rstrip('/') != HOME or field.count() != 1 or field.input_value()
-                or control(page, r'^(?:start search|generate report|create report)$').count()):
+                or control(page, r'^(?:generate report|create report)$').count()):
             raise JobError('Expected one empty upload control and no prior search.')
+        homepage_start(page)
 
     def search(self, run):
         with self.lock:

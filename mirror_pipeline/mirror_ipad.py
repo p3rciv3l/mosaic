@@ -1,4 +1,4 @@
-"""Pair one iPad with Mosaic over Wi-Fi. Only fictional rehearsals are available."""
+"""Pair one iPad with Mosaic over Wi-Fi. Rehearse unless --live-visits is explicit."""
 
 import argparse
 import asyncio
@@ -21,9 +21,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import qrcode
 from qrcode.image.svg import SvgPathImage
 
-from mirror_reveal import Installation, background, settings
+from mirror_reveal import Installation, background, settings, warm_reader
+from reveal_codex import JobError
 
-SITE = 'https://p3rciv3l.github.io/mosaic/'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=4'
 PORT = 8879
 STATIC = Path(__file__).resolve().with_name('static')
 PAIR_TTL = 15 * 60
@@ -97,17 +98,21 @@ class WirelessFrames:
             self.condition.notify_all()
 
 
-class Rehearsal:
+class WirelessVisit:
     """One peer, camera, display owner and visit history per pairing."""
 
-    def __init__(self, diagnostic=False):
-        args = settings(['--source', 'ipad'] + (['--select-only'] if diagnostic else []))
+    def __init__(self, diagnostic=False, live_app=None):
+        self.app = live_app or Installation(settings(
+            ['--source', 'ipad'] + (['--select-only'] if diagnostic else [])))
+        args = self.app.args
         self.frames = args.source = WirelessFrames()
         args.monitor = self.monitor
         self.progress = {}
         self.left = False
         self.painted = None
-        self.app = Installation(args)
+        self.ready = False
+        self.submissions = 0
+        self.last_outcome = ''
         self.display = secrets.token_hex(16)
         self.peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self.channel = None
@@ -165,12 +170,15 @@ class Rehearsal:
             with self.app.lock:
                 if action == 'ping':
                     self.last_ping = self.app.last_display = time.monotonic()
+                elif action == 'ready' and data.get('mode') == (
+                        'live-verbal-v1' if self.app.args.live else 'rehearsal'):
+                    self.ready = True
                 elif action == 'stop':
                     self.done.set()
                 elif action == 'painted':
                     self.app.painted(data, self.display)
                     self.painted = self.app.current.painted_ms
-                elif action == 'leave':
+                elif action == 'leave' and not self.app.args.live:
                     run = self.app.current
                     if run and run.id == data.get('id') and self.app.owner == self.display:
                         self.left = True
@@ -186,6 +194,22 @@ class Rehearsal:
         await self.peer.setLocalDescription(await self.peer.createAnswer())
         return self.peer.localDescription.sdp
 
+    def submit(self, run, now):
+        """Only the local live launcher can enable prearranged visits."""
+        app = self.app
+        with app.lock, run.lock:
+            if (not self.ready or not self.started or self.done.is_set() or not app.session
+                    or not app.args.live or app.current is not run or run.phase != 'selected'):
+                return
+            if (run.hidden or len(run.selected) != 1 or now - self.last_ping > 2
+                    or now - app.last_frame > .6 or now - run.started > 2):
+                app.end(run)
+                return
+            app.start(dict(id=run.id, agreed=True, chrome=True), display=self.display,
+                      prearranged=True)
+            self.submissions += 1
+            print(f'Visit {self.submissions} · one fresh selection approved by verbal consent.', flush=True)
+
     async def run(self):
         app = self.app
         previous, heartbeat = None, 0
@@ -193,11 +217,23 @@ class Rehearsal:
             now = time.monotonic()
             ch = self.channel
             if not self.started:
-                if now - self.created > 25:
+                if now - self.created > 180 or (not self.channel and now - self.created > 25):
                     return
                 if not (ch and ch.readyState == 'open' and self.frames.received):
                     await asyncio.sleep(.05)
                     continue
+                if not self.ready:
+                    if now - self.last_ping > 8:
+                        return
+                    self.status = 'paired'
+                    if now >= heartbeat:
+                        ch.send(json.dumps(dict(phase='paired', mode=app.args.mode)))
+                        heartbeat = now + 1
+                    await asyncio.sleep(.05)
+                    continue
+                # Keep setup and preview frames out of the selection window.
+                with self.frames.condition:
+                    self.frames.slot = None
                 self.last_ping = now
                 with app.lock:
                     app.displays[self.display] = ch
@@ -211,9 +247,16 @@ class Rehearsal:
                 if app.camera_stop is None:
                     return
                 run = app.current
+                if run and app.args.live:
+                    self.submit(run, now)
                 view = run.screen() if run else app.idle()
                 view['mode'] = app.args.mode
-                self.status = 'Fictional reveal' if view.get('name') else view.get('phase', 'Connected')
+                if view.get('name'):
+                    self.status = 'revealed' if app.args.live else 'Fictional reveal'
+                else:
+                    self.status = view.get('phase', 'Connected')
+                if self.status in ('blocked', 'no_match', 'revealed'):
+                    self.last_outcome = self.status
                 if self.status != 'wait_clear':
                     self.left = False
             if previous != view or now >= heartbeat:
@@ -225,7 +268,7 @@ class Rehearsal:
 
     async def close(self):
         self.done.set()
-        self.app.close()
+        await asyncio.to_thread(self.app.close)
         self.frames.close()
         self.app.displays.clear()
         if self.video:
@@ -236,9 +279,11 @@ class Rehearsal:
 
 
 class Station:
-    def __init__(self, host, diagnostic=False):
+    def __init__(self, host, diagnostic=False, live_app=None):
         self.host = host
         self.diagnostic = diagnostic
+        self.live_app = live_app
+        self.finished = asyncio.Event()
         self.visit = self.task = None
         self.rotate()
 
@@ -255,14 +300,14 @@ class Station:
         if request.headers.get('Origin') != f'http://{self.host}:{PORT}':
             raise web.HTTPForbidden()
         raw = await request.text()
-        if self.visit is not None or time.monotonic() >= self.expiry:
+        if self.finished.is_set() or self.visit is not None or time.monotonic() >= self.expiry:
             raise web.HTTPConflict()
         code = self.code
         try:
             offer = unseal(code, raw, b'offer')
         except (ValueError, InvalidTag):
             raise web.HTTPForbidden() from None
-        visit = self.visit = Rehearsal(self.diagnostic)
+        visit = self.visit = WirelessVisit(self.diagnostic, self.live_app)
         self.rotate()  # an old offer cannot be replayed, even after a disconnect
         try:
             answer = await asyncio.wait_for(visit.answer(offer), 12)
@@ -281,6 +326,10 @@ class Station:
     async def finish(self, visit):
         await visit.close()
         self.visit = self.task = None
+        if self.live_app:
+            self.finished.set()
+            print('Live session disconnected. Further searches disabled.', flush=True)
+            return
         self.rotate()
         print('Disconnected · scan the new code to reconnect.', flush=True)
 
@@ -296,7 +345,11 @@ class Station:
         if not self.visit and time.monotonic() >= self.expiry:
             self.rotate()
         if request.path == '/':
-            return web.Response(text=(STATIC / 'wireless.html').read_text(), content_type='text/html')
+            html = (STATIC / 'wireless.html').read_text()
+            if self.live_app:
+                html = html.replace('Wireless rehearsal', 'Live visits').replace(
+                    'Fictional results only.', 'Verbal consent before entry. One automatic search per visit.')
+            return web.Response(text=html, content_type='text/html')
         if request.path == '/qr':
             if self.visit:
                 raise web.HTTPConflict()
@@ -308,6 +361,7 @@ class Station:
             if self.visit.left:
                 progress['reason'] = 'left'
             return web.json_response(dict(status=self.visit.status, size=frames.size,
+                                          visits=self.visit.submissions, outcome=self.visit.last_outcome,
                                           painted=self.visit.painted, count=frames.received,
                                           skipped=frames.overwritten, **progress))
         return web.json_response(dict(code=self.code, stamp=self.stamp, site=SITE))
@@ -321,8 +375,8 @@ async def no_cache(request, handler):
     return response
 
 
-async def serve(host, diagnostic, launch):
-    station = Station(host, diagnostic)
+async def serve(host, diagnostic, launch, live_app=None):
+    station = Station(host, diagnostic, live_app)
     local = web.Application(middlewares=[no_cache])
     for path in ('/', '/qr', '/status'):
         local.router.add_get(path, station.operator)
@@ -338,10 +392,10 @@ async def serve(host, diagnostic, launch):
             await runner.setup()
             await web.TCPSite(runner, addr, PORT).start()
         url = f'http://127.0.0.1:{PORT}/'
-        print(f'Wireless rehearsal · open {url} on this Mac for the QR code. Ctrl+C stops.', flush=True)
+        print(f'Mosaic · open {url} on this Mac for the QR code. Ctrl+C stops.', flush=True)
         if launch:
             subprocess.run(['open', '-a', 'Google Chrome', url], check=True)
-        await asyncio.Event().wait()
+        await station.finished.wait()
     finally:
         for runner in reversed(runners):
             await runner.cleanup()
@@ -351,15 +405,31 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--open', action='store_true', help='Show the QR code in regular Chrome')
     parser.add_argument('--address', help='Mac Wi-Fi IPv4 address, automatically detected by default')
-    parser.add_argument('--select-only', action='store_true', help='Show camera diagnostics instead of a reveal')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--select-only', action='store_true', help='Show camera diagnostics instead of a reveal')
+    modes.add_argument('--live-visits', action='store_true',
+                       help='I will obtain verbal consent before each arrival for automatic capture, '
+                            'PimEyes search, public display and in-session redisplay.')
     options = parser.parse_args()
     settings(['--source', 'ipad'])  # check both local detectors before offering a code
+    live = None
     try:
         ip = ipaddress.IPv4Address(options.address or wifi_address())
         if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
             raise ValueError('Choose your Mac Wi-Fi address')
-        asyncio.run(serve(str(ip), options.select_only, options.open))
+        if options.live_visits:
+            live = Installation(settings(['--source', 'ipad', '--live', '--playwright']))
+            print('LIVE · Obtain verbal consent before anyone enters view. '
+                  'Allow the connection in regular Chrome if prompted.', flush=True)
+            live.session.prepare(live.shutdown)
+            background(warm_reader)
+        asyncio.run(serve(str(ip), options.select_only, options.open, live))
     except KeyboardInterrupt:
         pass
+    except JobError as exc:
+        raise SystemExit(f'Chrome setup stopped. {exc}') from None
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f'Check Wi-Fi and port {PORT}. {exc}') from None
+    finally:
+        if live:
+            live.close()

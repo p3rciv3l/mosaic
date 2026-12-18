@@ -331,7 +331,7 @@ class Installation:
             if self.camera_stop is stop:
                 self.close_camera(phase)
 
-    def start_selection(self, run, launch_time=None):
+    def start_selection(self, run, launch_time=None, *, prearranged=False):
         """Consume the owner's single launch decision or a participant's switch press."""
         with run.lock:
             if self.args.once:
@@ -341,15 +341,16 @@ class Installation:
                     raise ValueError('Participant visit has not been claimed.')
                 run.consent = self.desktop.participant_grant
             else:
-                run.consent = dict(search=True, publicReveal=True, selfTest=self.args.once,
+                run.consent = dict(search=True, publicReveal=True, selfTest=self.args.once and not prearranged,
                                    chrome=bool(self.desktop or self.session), at=launch_time or time.time(),
-                                   source='self-test launch' if launch_time is not None else 'switch')
+                                   source=('verbal consent' if prearranged else
+                                           'self-test launch' if launch_time is not None else 'switch'))
             if launch_time is None:
                 run.timings['approved'] = run.elapsed()
             run.status('intake')
             background(self.begin, run)
 
-    def start(self, data, *, display):
+    def start(self, data, *, display, prearranged=False):
         with self.lock:
             if self.desktop and self.desktop.owner_authorized:
                 raise ValueError('This one-time test is camera-triggered.')
@@ -365,7 +366,7 @@ class Installation:
                         or data.get('id') != run.id or data.get('agreed') is not True
                         or run.phase != 'selected' or not run.selected or time.monotonic() - self.last_frame > .6):
                     raise ValueError('No current selection.')
-                self.start_selection(run)
+                self.start_selection(run, prearranged=prearranged)
                 return run.id
             if (self.current or self.consumed or data.get('ready') != self.ready or data.get('mode') != self.args.mode
                     or data.get('agreed') is not True):

@@ -2,6 +2,9 @@
 import asyncio
 import json
 from pathlib import Path
+import tempfile
+import time
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -9,7 +12,9 @@ from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, V
 from cryptography.exceptions import InvalidTag
 import numpy as np
 
-from mirror_ipad import Rehearsal, WirelessFrames, code_for, seal, unseal
+from mirror_ipad import WirelessVisit, WirelessFrames, code_for, seal, unseal
+from mirror_reveal import Installation, settings
+from reveal_research import Visit
 from mirror_presence import Person
 
 
@@ -38,7 +43,7 @@ class WirelessTests(unittest.TestCase):
 class PeerTests(unittest.IsolatedAsyncioTestCase):
     async def test_fictional_reveal_paint_and_disconnect_across_real_webrtc(self):
         with patch('mirror_reveal.DEFAULT_MODEL', Path(__file__)), patch('mirror_reveal.FACE_MODEL', Path(__file__)):
-            receiver = Rehearsal()
+            receiver = WirelessVisit()
         sender = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         sender.addTrack(VideoStreamTrack())
         channel = sender.createDataChannel('mosaic')
@@ -50,6 +55,8 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             view = json.loads(raw)
             views.append(view)
             channel.send(json.dumps({'action': 'ping'}))
+            if view.get('phase') == 'paired':
+                channel.send(json.dumps({'action': 'ready', 'mode': 'rehearsal'}))
             if view.get('name'):
                 channel.send(json.dumps({'action': 'painted', 'id': view['visit']}))
                 revealed.set()
@@ -85,6 +92,45 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(run.cancel.is_set())
             self.assertEqual(run.screen(), {})
             self.assertIsNone(receiver.app.current)
+
+    async def test_prearranged_session_needs_live_entry_and_one_fresh_selection_per_visit(self):
+        with (tempfile.TemporaryDirectory() as folder, patch('mirror_reveal.FACE_MODEL', Path(__file__)),
+              patch('mirror_playwright.SessionBrowser'), patch('mirror_reveal.background') as launch):
+            app = Installation(settings(['--source', 'ipad', '--live', '--playwright',
+                                         '--downloads', folder, '--detector', __file__]))
+            receiver = WirelessVisit(live_app=app)
+            self.addAsyncCleanup(receiver.close)
+            app.displays[receiver.display] = object()
+            app.camera_stop = threading.Event()
+            receiver.started = True
+
+            def arrive():
+                app.last_frame = time.monotonic()
+                run = Visit(history=app.history)
+                run.selected = [b'synthetic']
+                run.status('selected')
+                app.activate(run, receiver.display)
+                return run
+
+            first = arrive()
+            receiver.message('{"action":"ready","mode":"rehearsal"}')
+            receiver.submit(first, time.monotonic())
+            launch.assert_not_called()
+            receiver.message('{"action":"ready","mode":"live-verbal-v1"}')
+            receiver.submit(first, time.monotonic())
+            receiver.submit(first, time.monotonic())
+            self.assertEqual(first.consent['source'], 'verbal consent')
+            self.assertTrue(first.consent['chrome'])
+            self.assertEqual(launch.call_count, 1)
+            app.end(first)
+            stale = arrive()
+            receiver.submit(stale, time.monotonic() + 3)
+            self.assertTrue(stale.cancel.is_set())
+            second = arrive()
+            receiver.submit(first, time.monotonic())
+            receiver.submit(second, time.monotonic())
+            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(receiver.submissions, 2)
 
 
 if __name__ == '__main__':
