@@ -1,6 +1,13 @@
 'use strict';
 const $=selector=>document.querySelector(selector);
 const setup=$('#setup'), mirror=$('iframe'), video=$('video'), input=$('input');
+const lens=$('#lens'), toggle=$('#toggle');
+const testing=new URLSearchParams(location.search).get('preview')==='1';
+function showCamera(show){
+  document.body.classList.toggle('preview',show);
+  toggle.textContent=show?'Hide camera':'Show camera';
+}
+toggle.onclick=()=>showCamera(!document.body.classList.contains('preview'));
 const next=$('#next'), label=$('#next span'), cancel=$('#cancel'), error=$('#error');
 const initial=$('#info').textContent;
 const full=()=>document.fullscreenElement||document.webkitFullscreenElement||navigator.standalone||
@@ -31,7 +38,7 @@ function clean(code){return code.toUpperCase().replace(/[\s-]/g,'')}
 function fill(code){input.value=code.match(/.{1,4}/g)?.join(' ')||''}
 if(location.hash){
   const code=clean(location.hash.slice(1));
-  history.replaceState(null,'',location.pathname);
+  history.replaceState(null,'',location.pathname+location.search);
   if(/^[A-Z2-7]{24}$/.test(code))fill(code);
 }
 function address(code){
@@ -55,6 +62,33 @@ async function decrypt(key,answer){
   const text=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12),additionalData:encoder.encode('answer')},key,bytes.slice(12));
   return new TextDecoder().decode(text);
 }
+// The tracking video may be downscaled by WebRTC. Read one camera-resolution
+// frame into memory per request and return it only to the paired receiver.
+async function sendStill(s,id){
+  if(!s.active||s.capturing||document.hidden||!s.live||!/^[0-9a-f]{16}$/.test(id))return;
+  s.capturing=true;
+  const canvas=document.createElement('canvas');
+  try{
+    const w=video.videoWidth,h=video.videoHeight;
+    if(!w||!h||video.readyState<2)return;
+    const ratio=Math.min(1,1920/Math.max(w,h));
+    canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);
+    canvas.getContext('2d').drawImage(video,0,0,canvas.width,canvas.height);
+    const blob=await new Promise(done=>canvas.toBlob(done,'image/jpeg',.94));
+    if(!blob||blob.size>1500000||s!==current||s.channel.readyState!=='open')return;
+    const pixels=new Uint8Array(await blob.arrayBuffer());
+    for(let start=0;start<pixels.length;start+=16000){
+      if(s!==current||s.channel.readyState!=='open')return;
+      const part=pixels.subarray(start,start+16000);
+      const packet=new Uint8Array(part.length+17);
+      packet.set(encoder.encode(id));packet[16]=Number(start+part.length===pixels.length);
+      packet.set(part,17);s.channel.send(packet);
+    }
+  }finally{
+    canvas.width=canvas.height=0;
+    s.capturing=false;
+  }
+}
 function fail(text){
   const s=current;
   current=null;
@@ -68,6 +102,9 @@ function fail(text){
   }
   mirror.hidden=true;
   mirror.removeAttribute('srcdoc');
+  lens.hidden=toggle.hidden=true;
+  showCamera(false);
+  $('#visual').insertBefore(video,$('#visual i'));
   video.srcObject=null; video.hidden=true; $('canvas').hidden=false;
   $('#key').hidden=false; cancel.hidden=true; setup.hidden=false;
   $('h1').textContent='Pair your iPad';
@@ -93,7 +130,7 @@ async function preview(){
   next.disabled=true; cancel.hidden=false; error.hidden=true;
   label.textContent='Opening camera…';
   const stream=await navigator.mediaDevices.getUserMedia({
-    audio:false,video:{facingMode:{ideal:'user'},width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30,max:30}}
+    audio:false,video:{facingMode:{ideal:'user'},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30,max:30}}
   });
   if(s!==current){stream.getTracks().forEach(t=>t.stop());return}
   s.stream=stream; video.srcObject=stream; video.hidden=false;
@@ -105,7 +142,9 @@ async function preview(){
   const pc=s.pc=new RTCPeerConnection({iceServers:[],bundlePolicy:'max-bundle'});
   const track=stream.getVideoTracks()[0];
   track.onended=()=>{if(current===s)fail('Camera stopped. Scan the latest code to reconnect.')};
-  pc.addTransceiver(track,{direction:'sendonly',streams:[stream]});
+  const {width,height}=track.getSettings();
+  const scale=Math.max(1,Math.max(width||0,height||0)/1280);
+  pc.addTransceiver(track,{direction:'sendonly',streams:[stream],sendEncodings:[{scaleResolutionDownBy:scale}]});
   const ch=s.channel=pc.createDataChannel('mosaic');
   pc.onconnectionstatechange=()=>{
     if(current===s && ['failed','closed'].includes(pc.connectionState))fail('Connection lost. Scan the new code on the Mac.');
@@ -123,10 +162,14 @@ async function preview(){
   };
   ch.onmessage=e=>{
     if(current!==s)return;
-    s.last=Date.now(); s.latest=e.data;
+    s.last=Date.now();
+    const message=JSON.parse(e.data);
+    if(message.still){sendStill(s,message.still);return}
+    lens.classList.toggle('dim',Boolean(message.name));
+    s.latest=e.data;
     if(!s.paired){
       clearTimeout(s.timer); s.paired=true;
-      const live=s.live=JSON.parse(e.data).mode==='live';
+      const live=s.live=message.mode==='live';
       $('header span').textContent=live?'Live visits':'Fictional rehearsal';
       $('h1').textContent='Connected';
       $('#info').textContent=live?
@@ -165,6 +208,10 @@ async function enterMirror(s){
   }
   if(current!==s||s.channel.readyState!=='open')return;
   error.hidden=true;
+  lens.append(video); lens.hidden=false;
+  video.play().catch(()=>{});
+  toggle.hidden=!testing;
+  if(!s.active)showCamera(testing);
   setup.hidden=true; mirror.hidden=false;
   if(!s.active){
     s.active=true;
@@ -178,6 +225,8 @@ async function enterMirror(s){
 for(const event of ['fullscreenchange','webkitfullscreenchange']){
   document.addEventListener(event,()=>{
     if(current?.active&&!full()&&!current.windowed){
+      lens.hidden=toggle.hidden=true;
+      $('#visual').insertBefore(video,$('#visual i'));
       mirror.hidden=true; setup.hidden=false;
       $('h1').textContent='Resume';
       $('#info').textContent='Tap to hide the Safari toolbar again. Cancel disconnects the camera.';
@@ -189,7 +238,7 @@ window.mosaicDisplay=receive=>{
   const s=current;
   if(!s?.active)return;
   s.receive=receive;
-  s.channel.send(JSON.stringify({action:'ready',mode:s.live?'live-verbal-v1':'rehearsal'}));
+  s.channel.send(JSON.stringify({action:'ready',mode:s.live?'live-verbal-v1':'rehearsal',still:true}));
   if(s.latest)receive(s.latest);
   return data=>{
     if(s===current && s.channel.readyState==='open')s.channel.send(JSON.stringify(data));
