@@ -70,6 +70,13 @@ function display(mode) {
   };
 }
 
+test('Playwright stills disclose 24-hour review before confirmation',()=>{
+  const {send,node,requests}=display('photo');
+  send({mode:'photo',ready:'nonce',chrome:true});
+  assert.match(node('caption').textContent,/PimEyes.*24 hours/);
+  assert.deepEqual(requests,[]);
+});
+
 test('modified Space for desktop shortcuts cannot start or interrupt a test',()=>{
   const {send,key,requests}=display('live');
   send({phase:'selected',visit:'one'});

@@ -147,7 +147,7 @@ function intro(s) {
   begin.firstElementChild.textContent=s.mode?.endsWith('demo')?'Rehearse':s.mode==='report'?'Read report':'Search';
   const local=['position','steady','face_camera','locked'].includes(s.phase);
   const caption=s.phase==='camera_error'?'Check camera access and reload the mirror.':
-    idle?copy[s.mode]+(chromeAccess?' I agree to Chrome control for this search. A later match on my full name can show these findings again during this session.':''):local?'Frames stay on this Mac.':'';
+    idle?copy[s.mode]+(chromeAccess?' I agree to Chrome control and 24 hours of photo review on this Mac, even with no match. A later match on my full name can show these findings again during this session.':''):local?'Frames stay on this Mac.':'';
   node('caption').hidden=!caption;
   node('caption').textContent=caption||'';
   node('hint').textContent=idle?'Tap or press Space':

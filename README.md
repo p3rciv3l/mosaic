@@ -29,30 +29,70 @@ search and PDF timings, research activity, display confirmations and departure.
 The first image and source pair in a verified report starts up to eight Luna
 workers while the Mac reads the original pages. They look for other pages from
 the same publisher. The Mac checks the image links locally and retries transient
-page failures twice. A supported name starts research into public work.
+page failures twice. In the live iPad and Mac modes, Astra starts a Google
+Lens search alongside Luna. Playwright opens a temporary Google Images tab
+on the existing regular Chrome connection and submits the first eligible
+public HTTPS image link in that report once. The camera photo, full frame
+and PDF stay out of Lens.
+There is no Google search when PimEyes returns no report or no eligible image.
+If Google requests verification, Mosaic leaves the tab open for the operator.
+A challenge or browser failure pauses Lens for this session. Luna continues.
+
+The Lens agent selects up to four additional publisher pages. The Mac requires
+the exact report image URL and a credit on the page. Copies hosted under a
+different URL can be missed. A separate Astra reviewer checks publisher text and
+captions independently of the proposed winner. A name must agree with
+verified evidence on the same page before it can appear, restore saved
+findings or start public-work research. Ambiguity leaves the display blank
+while the normal retry process continues. No gender guess is used.
 Closing the iPad tab ends that visit. Leave the Mac running
 and scan its new QR code to reconnect with the same Chrome attachment.
 Use Ctrl+C in the original Terminal or `mosaic stop` to end the session.
 
-In either live mode, open **Recent uploads** on the [Mac dashboard](http://127.0.0.1:8879/)
-to inspect the exact JPEGs selected in Chrome. Click **Refresh** to see later
-attempts. Each photo expires two minutes after selection, including no-match
-attempts. The review copies stay in Mac memory across iPad reconnects and are
-cleared on shutdown. The panel closes when you switch tabs. This timer applies
-only to local review copies. PimEyes controls its own retention.
+Run **`mosaic uploads`** to open the last 24 hours of photos in Finder, even
+after shutdown. Press Space to preview a file. Mosaic saves the exact JPEG or
+PNG accepted by Chrome in live Playwright sessions, including retries and
+no matches. A saved file confirms selection, not a completed search. The
+[Mac dashboard](http://127.0.0.1:8879/) shows the last two minutes of wireless
+selections under **Recent uploads**. This in-memory view clears on shutdown.
+
+The private folder is `~/Library/Application Support/Mosaic/Uploads/`.
+Time Machine excludes it. A Mac login job removes expired copies every minute
+while awake and signed in, and catches up on login or when you open the folder
+with `mosaic uploads`. Originals, downloaded reports and PimEyes records are
+separate. Keep the folder and filenames unchanged for automatic cleanup.
 
 | Command | Use |
 | --- | --- |
 | `mosaic` | Live installation with the camera preview and test messages hidden |
 | `mosaic preview` | Same live pipeline with the mirrored front camera, countdowns and status visible on the iPad |
+| `mosaic local` | Live camera, preview and results on this Mac, with the same search and review pipeline |
+| `mosaic local demo` | Mac camera with fictional results and no photo uploads |
+| `mosaic local status` | Show the Mac preview's latest progress |
+| `mosaic local stop` | Stop only the Mac preview |
+| `mosaic lens` | Paste a public image link or choose a saved report and search once in regular Chrome |
 | `mosaic --rehearse` | Local rehearsal with fictional results |
 | `mosaic status` | Check the current session from another Terminal window |
+| `mosaic uploads` | Review the last 24 hours of Chrome selections in Finder |
 | `mosaic stop` | Disconnect the iPad and stop the current receiver |
 | `mosaic check` | Check setup and test the research scheduler locally without uploading a photo |
 
 Running the same command again opens the current dashboard and follows its
 progress. Stop the receiver before changing modes. The alias `mosaic --preview`
 also works.
+
+## Search one image with Google Lens
+
+Run **`mosaic lens`** in Terminal. Paste a public HTTPS image link or enter
+the number of a report from Downloads. Reports from both receivers appear
+by time, newest first. If there are several eligible images, choose one
+by number in report order. Press Enter without a selection to cancel.
+You can also run `mosaic lens path/to/report.pdf`.
+
+Use only images approved for Google Lens. This command opens a separate
+connection to regular Chrome and may ask you to click **Allow**. It leaves
+the Google results or verification prompt open. It starts no camera, creates
+no PimEyes search and sends no results to the display.
 
 | Mac launcher | What happens after full screen starts |
 | --- | --- |
@@ -89,9 +129,12 @@ from `mirror_pipeline/` instead of the launcher. [Engineering notes](mirror_pipe
 ## Run live wireless visits
 
 **Obtain verbal consent before anyone enters camera view.** Explain that the
-system can send up to four photos per visit to PimEyes, research public sources and
+system can send up to four photos per visit to PimEyes, send one public report
+image link per verified report to Google Lens, research public sources and
 display the name and findings, including on return during this session.
-Explain that the operator can review each upload on the Mac for two minutes.
+Include 24 hours of photo storage on this Mac for operator review, even when
+there is no match. Older iPad pages show a correction during pairing. Tap
+**Continue pairing** after reading it.
 Matches can be wrong. Reports and external service records can persist.
 The software cannot check consent or distinguish namesakes.
 
@@ -123,6 +166,9 @@ The software cannot check consent or distinguish namesakes.
    retries and public findings can continue to appear. Departure cancels
    pending retries. An uncertain submission, sign-in prompt, terms change or
    verification challenge stops automatic submission.
+   If the connection to Chrome has dropped before a new upload, Mosaic tries
+   to reconnect once. Click **Allow** if prompted. If Chrome refuses the
+   connection, restart Mosaic when the installation is idle.
    After four unsuccessful tries the iPad shows “You are hard to find.” in red
    until the next person arrives. After a failure, a new arrival can start once
    the previous face and torso have both been gone for 0.6 seconds.
@@ -139,6 +185,30 @@ The software cannot check consent or distinguish namesakes.
    Namesakes can share results. Stopping Mosaic clears session memory.
    Restarting Mosaic or Chrome can require another approval.
 
+## Optional participant details
+
+During a wireless live visit, wait for the name on the iPad. On the Mac, open
+**Optional participant details** and let the participant supply their own
+public HTTPS page. It can include either or both of these plain-text lines,
+each in a separate paragraph.
+
+```text
+Mosaic location: North Bay, ON
+
+Mosaic family: Sister J., Father T.
+```
+
+The participant approves sending the page to Codex and Parallel, checks the
+name on the mirror, and selects each line to show. Use a city or area and
+family roles with optional initials. No home address or relative lookup runs.
+**Remove from mirror** withdraws the lines. A changed match or the end of
+the visit clears them. They stay out of return memory and follow-up research.
+
+This uses the Mac's Codex login and Parallel's free, rate-limited page fetch.
+No Parallel key is needed. Both providers can receive the URL and page contents.
+Use only a page already intended for public viewing. Staff must check consent
+and page ownership. Mosaic cannot verify either.
+
 ## Set up the Mac
 
 Install [uv](https://docs.astral.sh/uv/), regular Google Chrome and the Codex CLI.
@@ -149,6 +219,22 @@ verified at startup. To run from any directory, add a link on your PATH once
 with `mkdir -p ~/.local/bin && ln -s "$PWD/mosaic" ~/.local/bin/mosaic`.
 Keep the folder in place after linking. The standalone Python commands below
 run from `mirror_pipeline/`.
+
+## Test live on this Mac
+
+Run **`mosaic local`**. In the [local Chrome window](http://127.0.0.1:8880/)
+click **Start camera**, check the framing, then **Start live**. Allow camera
+access and Chrome debugging if prompted. Keep the preview visible. No QR code
+or iPad is needed. The camera preview and display use the files in this checkout.
+The Mac listens only on loopback port 8880, separately from the wireless receiver
+on port 8879. If both are armed, both can start real searches.
+
+Local refers to the camera and display. Live searches still use PimEyes, public
+report image links with Google Lens, and online research. Obtain the same verbal
+consent as for wireless live visits, including 24-hour local photo review.
+After the 10-second setup countdown, a visitor can trigger four searches with
+three seconds between failed tries. **Disconnect** releases the camera.
+Use `mosaic local stop` to shut down the Mac preview.
 
 ## Rehearse locally
 
@@ -169,8 +255,8 @@ Detection cannot verify identity. Keep one person in view.
 
 ## Run local-camera visits with a switch
 
-Confirm consent to capture, search, public display and redisplay within this
-session. Use the signed-in, visible Chrome window with local debugging on
+Confirm consent to capture, search, 24-hour local photo review, public display
+and redisplay within this session. Use the signed-in, visible Chrome window with local debugging on
 `127.0.0.1:9222` and a signed-in Codex CLI. Leave debugging enabled.
 
 ```sh
@@ -191,6 +277,7 @@ Downloaded reports and external service records persist separately.
 
 These use a dedicated Playwright profile. **Sign in to Mirror.command** prepares
 it. **Start Mirror.command** is for one prearranged participant. **Start Desktop
-Test.command** is the owner's private self-test. Both start a real search on
+Test.command** is the owner's private self-test. Confirm consent for 24-hour
+local photo review before launch. Both start a real search on
 the first steady selection within 60 seconds, without a switch. Each launch
 has separate memory. Use the multi-visit command above for return testing.

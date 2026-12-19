@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Error, TimeoutError as PlaywrightTimeout, sync_playwright
 
@@ -17,7 +17,7 @@ from mirror_download import completed_pdf
 from mirror_queue import sha256_image
 from mirror_terminal import log
 from reveal_codex import JobError
-from reveal_sources import MAX_REPORT
+from reveal_sources import MAX_REPORT, domain, lens_image, public_url
 
 HOME = 'https://pimeyes.com/en'
 PROFILE = Path.home() / 'Library' / 'Application Support' / 'Mosaic' / 'Playwright'
@@ -676,8 +676,94 @@ class PlaywrightBrowser:
             self.pool.shutdown(wait=False)
 
 
+LENS_HOME = 'https://images.google.com/?hl=en'
+
+
+def google_page(url):
+    p = urlsplit(url)
+    return (p.scheme == 'https' and p.netloc in ('images.google.com', 'www.google.com', 'lens.google.com')
+            and p.path in ('', '/', '/imghp', '/search'))
+
+
+def result_links(links):
+    """Ignore ads, Google navigation and tracking parameters. Never follow them in Chrome."""
+    found = []
+    for raw in links:
+        link = public_url(raw)
+        if not link:
+            continue
+        p = urlsplit(link)
+        if p.hostname == 'www.google.com' and p.path in ('/url', '/imgres'):
+            params = parse_qs(p.query)
+            link = public_url((params.get('imgrefurl') or params.get('url') or params.get('q') or [''])[0])
+        if (not link or not link.startswith('https://') or '?' in link or link in found
+                or domain(link) in ('google.com', 'googleusercontent.com', 'gstatic.com',
+                                    'googleadservices.com', 'youtube.com')):
+            continue
+        found.append(link)
+    return found
+
+
+def search_lens(page, image, guard):
+    """Use Google Images' visible Paste image link control once. No file input."""
+    def check():
+        guard()
+        if page.url.startswith('https://www.google.com/sorry/'):
+            raise JobError('Google requested verification. Continue manually in the open tab.')
+        if not google_page(page.url):
+            raise JobError('Unexpected Google page.')
+
+    if not lens_image(image):
+        raise JobError('No eligible public image link.')
+    guard()
+    page.goto(LENS_HOME, wait_until='domcontentloaded', timeout=4500)
+    check()
+    button = page.locator('[aria-label="Search by image"]:visible')
+    button.click(timeout=1800)
+    field = page.locator('input[placeholder*="image link" i]:visible')
+    field.wait_for(state='visible', timeout=1800)
+    check()
+    # Google Images can open directly on /search?udm=2, with unrelated
+    # suggestions already in #search. A blank form there is a valid start.
+    landing = urlsplit(page.url)
+    if field.input_value() or parse_qs(landing.query).keys() & {'q', 'vsrid', 'vsint', 'imgurl', 'tbs'}:
+        raise JobError('Expected an empty Google Images search.')
+    field.fill(image, timeout=1000)
+    check()
+    if field.input_value() != image or urlsplit(page.url) != landing:
+        raise JobError('Google Images link changed.')
+    field.press('Enter', timeout=2500)
+    # Results are leads only. Similar-looking images, names and snippets never
+    # reach the research workers. Each destination needs independent verification.
+    until = time.monotonic() + 6
+    results_loaded = False
+    while time.monotonic() < until:
+        guard()
+        location = urlsplit(page.url)
+        if (location.scheme == 'https' and location.netloc == 'lens.google.com'
+                and location.path in ('/uploadbyurl', '/v3/uploadbyurl')):
+            page.wait_for_timeout(150)
+            continue
+        check()
+        # Google may change the landing URL several times. Only a new visual
+        # search result ID distinguishes Lens from the preloaded suggestions.
+        if location.path == '/search' and parse_qs(location.query).get('vsrid') and not field.is_visible():
+            page.wait_for_load_state('domcontentloaded', timeout=2000)
+            check()
+            results_loaded = True
+            links = page.locator('#search a[href]:visible, [role=main] a[href]:visible, main a[href]:visible')
+            urls = result_links(links.evaluate_all('els => els.slice(0, 100).map(el => el.href)'))
+            if urls:
+                check()
+                return urls
+        page.wait_for_timeout(150)
+    if not results_loaded:
+        raise JobError('Google never opened a new Lens results page. Check the open tab.')
+    return []
+
+
 class SessionBrowser:
-    """One connection to the owner's Chrome, one owned tab, one attempt per visit."""
+    """One Chrome connection, a PimEyes tab and an optional temporary Lens tab."""
     def __init__(self, downloads):
         self.downloads = Path(downloads).resolve()
         self.engine = self.browser = self.context = self.page = None
@@ -687,6 +773,8 @@ class SessionBrowser:
         self.lock = threading.Lock()
         self.pending = None
         self.used = set()
+        self.lens_used = set()
+        self.lens_paused = False
         self.blank = True
 
     def _active(self):
@@ -715,19 +803,25 @@ class SessionBrowser:
 
     def _open(self):
         self.engine = sync_playwright().start()
+        self._attach()
+        self._home()
+
+    def _attach(self):
         # Leave Chrome's normal download and display preferences alone.
-        self.browser = connect_regular_chrome(self.engine)
         self._active()
-        contexts = self.browser.contexts
+        browser = connect_regular_chrome(self.engine)
+        self._active()
+        contexts = browser.contexts
         if len(contexts) != 1:
             raise JobError('Cannot identify a unique regular Chrome context.')
         self.context = contexts[0]
         self.page = self.context.new_page()
+        self.blank = True
         self.page.set_default_timeout(3000)
         agent = self.page.evaluate('navigator.userAgent')
         if ' Chrome/' not in agent or 'HeadlessChrome/' in agent or ' Edg/' in agent:
             raise JobError('Expected visible Google Chrome.')
-        self._home()
+        self.browser = browser
 
     def _home(self):
         """Navigate only our blank tab. Recheck warmed controls before every upload."""
@@ -806,7 +900,24 @@ class SessionBrowser:
                 if 'browserReady' not in run.timings and page.url.rstrip('/') != HOME:
                     raise JobError('Unexpected page before upload.')
 
-        self._home()
+        # Only an unused, authorized visit can restore a dropped connection.
+        # Never recover by resubmitting a photo or adopting an existing tab.
+        if self.browser is None:
+            raise JobError('Chrome reconnection failed. Restart Mosaic when ready.')
+        try:
+            self._home()
+        except (Error, JobError):
+            # Playwright can first notice the disconnect while loading home.
+            if self.browser.is_connected():
+                raise
+            with run.lock:
+                authorized()
+            self.browser = self.context = self.page = None
+            log('CHROME', 'Connection dropped. Reconnecting once. Click Allow in Chrome if prompted.')
+            self._attach()
+            with run.lock:
+                authorized()
+            self._home()
         validate(self.page)
         try:
             return run_search(self.page, run, photo, report, run.cancel, validate=validate)
@@ -814,6 +925,60 @@ class SessionBrowser:
             # Clear the previous results even on cancellation. Never navigate a
             # repurposed tab or try the same visit again after a failure.
             self._clear_tab()
+
+    def image_sources(self, run, image):
+        """Queue exactly one Google lookup on the existing Playwright thread."""
+        def guard():
+            self._active()
+            with run.lock:
+                check_visit(run, self.stop)
+                if (run.demo or not run.pdf_hash or 'pdfVerified' not in run.timings
+                        or run.lens_image != image or not lens_image(image)
+                        or not all(run.consent.get(k) is True for k in
+                                   ('search', 'publicReveal', 'chrome', 'googleLens'))):
+                    raise JobError('Missing permission or verified report image.')
+
+        guard()
+        with self.lock:
+            self._active()
+            if run.id not in self.used or run.id in self.lens_used:
+                raise JobError('Unknown or already checked report.')
+            if self.lens_paused:
+                return []
+            self.lens_used.add(run.id)
+            task = self.pool.submit(self._image_sources, image, guard)
+        try:
+            return self._wait(task)
+        except JobError:
+            # Do not retry a challenge, sign-in, unexpected navigation or
+            # broken Google interface on the next photo or iPad reconnect.
+            guard()
+            with self.lock:
+                self.lens_paused = True
+            log('LENS', 'Google unavailable. Lens paused for this session. Continuing with report pages.')
+            return []
+
+    def _image_sources(self, image, guard):
+        guard()
+        if not self.browser or not self.browser.is_connected() or self.browser.contexts != [self.context]:
+            raise JobError('Chrome session changed.')
+        page = self.context.new_page()
+        completed = False
+        try:
+            page.set_default_timeout(1800)
+            if page.url != 'about:blank':
+                raise JobError('Expected a fresh Google Images tab.')
+            urls = search_lens(page, image, guard)
+            completed = True
+            return urls
+        finally:
+            with suppress(Error):
+                if not page.is_closed():
+                    if page.url.startswith('https://www.google.com/sorry/'):
+                        log('LENS', 'Google requested human verification. Check the open tab.')
+                    elif len(self.context.pages) > 1 and (page.url == 'about:blank'
+                            or (completed and google_page(page.url))):
+                        page.close()
 
     def _clear_tab(self, *, closing=False):
         if self.page is None or self.page.is_closed():

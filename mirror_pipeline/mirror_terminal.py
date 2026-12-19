@@ -6,6 +6,7 @@ import time
 from urllib.request import urlopen
 
 STAGES = {
+    'mac_ready': 'Mac preview ready. Click Start camera in the Mosaic window.',
     'waiting': 'Scan the QR in Safari on the iPad.',
     'Connecting': 'Pairing the iPad over Wi-Fi.',
     'paired': 'Video connected. Waiting for the iPad display to start.',
@@ -55,6 +56,13 @@ MILESTONES = {
     'report': 'Report parsed',
     'firstScout': 'Luna source search started',
     'firstSource': 'First source read',
+    'lensStarted': 'Astra Lens session started',
+    'lensFinished': 'Astra Lens session finished',
+    'astraStarted': 'Astra checking publisher credits',
+    'astraReviewed': 'Astra review finished',
+    'astraApproved': 'Astra and publisher evidence agree',
+    'astraFailed': 'Astra review failed. Name withheld',
+    'astraUnresolved': 'Insufficient agreement after Astra review. Name withheld',
     'firstDiscovery': 'Parallel discovery started',
     'firstFactPainted': 'First finding displayed on iPad',
 }
@@ -78,7 +86,7 @@ class Console:
         timings = state.get('timings', {})
         if stage == 'searching' and 'resultsVisible' in timings:
             stage = 'results'
-        if stage == 'waiting' and self.stage != stage:
+        if stage in ('waiting', 'mac_ready') and self.stage != stage:
             self.visit = self.last_hint = None
             self.restored = self.countdown = 0
             if state.get('disconnected'):

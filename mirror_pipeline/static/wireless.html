@@ -16,6 +16,16 @@ img{width:100%;aspect-ratio:1;background:white;border-radius:8px}
 p{color:#bbb;max-width:30ch;margin:1.4em 0 0}
 a{color:white;text-underline-offset:.18em}
 footer{border-top:1px solid #414141;padding-top:18px;color:#bbb;font-size:15px}
+#card{border-top:1px solid #414141;padding:18px 0}
+#card p{max-width:60ch;margin:.7em 0;font-size:16px}
+#card label{display:block;margin:12px 0}
+#card summary,button,input[type=checkbox]{cursor:pointer}
+#card input[type=url],button{font:inherit;letter-spacing:inherit;padding:9px 14px;border-radius:6px;border:1px solid #555}
+#card input[type=url]{width:100%;background:#222;color:white}
+button{background:#fafafa;color:#111;margin:4px 8px 4px 0}
+button:disabled{opacity:.5;cursor:default}
+#withdraw{background:transparent;color:white}
+#cardError{color:#ff8279}
 code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:white;letter-spacing:.03em;margin-top:14px;user-select:all}
 #uploads{padding:16px 0;border-top:1px solid #414141}
 #uploads summary{cursor:pointer;font-weight:600}
@@ -43,9 +53,28 @@ code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:wh
   <small id="resolution"></small><p id="help"></p>
   <p id="timings" hidden></p><p id="counts"></p>
 </div></section>
+<details id="card" hidden>
+  <summary>Optional participant details</summary>
+  <form id="readCard" autocomplete="off">
+    <p>Use your own public page. Put each optional line in a separate paragraph.</p>
+    <p>Mosaic location: Brooklyn, NY<br>Mosaic family: Sister J., Father T.</p>
+    <p>Use a city or area and family roles with optional initials. Omit full names and street addresses.</p>
+    <input type="url" aria-label="Your public page" placeholder="https://…" id="pageUrl" maxlength="2048" required>
+    <label><input type="checkbox" id="allowFetch" required> I agree to send my public page to Codex and Parallel for review.</label>
+    <button>Read my page</button>
+  </form>
+  <p id="cardStatus" role="status"></p>
+  <form id="shareCard" hidden autocomplete="off">
+    <div id="choices"></div>
+    <button disabled>Show selected lines publicly for this visit</button>
+  </form>
+  <button type="button" id="withdraw" hidden>Clear</button>
+  <p id="cardError" role="alert" hidden></p>
+</details>
 <details id="uploads" hidden>
   <summary>Recent uploads</summary>
-  <p><button id="refresh" type="button">Refresh</button>Exact files selected in Chrome. Each expires after 2 minutes. Click a photo to enlarge.</p>
+  <p><button id="refresh" type="button">Refresh</button>Chrome selections from the last 2 minutes. Click a photo to enlarge.</p>
+  <p>For the last 24 hours, run <strong>mosaic uploads</strong> in Terminal on this Mac. This includes retries and no matches.</p>
   <p id="reviewStatus" role="status"></p>
   <div id="photos"></div>
 </details>
@@ -53,6 +82,71 @@ code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:wh
 </main>
 <script>
 const el=id=>document.getElementById(id);
+let cardToken='',cardPhase='',receipt='';
+async function sendCard(action,fields={}){
+  const token=cardToken;
+  el('cardError').hidden=true;
+  try{
+    const response=await fetch('/participant',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action,token,...fields})});
+    if(!response.ok)throw Error();
+    const result=await response.json();
+    if(cardToken!==token)return;
+    if(action==='clear')showCard(null);
+    if(action==='share')showCard({token,phase:'shared'});
+    if(action==='preview' && cardPhase==='blank')showCard({token,phase:'reading'});
+    if(action==='review' && cardPhase==='check'){
+      const labels=Object.entries(result.choices).map(([value,text])=>{
+        const label=document.createElement('label'),box=document.createElement('input');
+        box.type='checkbox';box.value=value;
+        label.append(box,' '+text);
+        return label;
+      });
+      el('choices').replaceChildren(...labels);
+      receipt=result.receipt;
+      el('shareCard').hidden=false;
+    }
+  }catch{
+    if(cardToken!==token)return;
+    el('cardError').textContent='Could not complete this step. Check the page URL and current visit.';
+    el('cardError').hidden=false;
+    if(action==='review')cardPhase='';
+  }
+}
+function showCard(state){
+  const token=state?.token||'', phase=state?.phase||'';
+  if(token===cardToken && phase===cardPhase)return;
+  if(token!==cardToken)el('card').open=false;
+  cardToken=token;cardPhase=phase;receipt='';
+  el('card').hidden=!token;
+  el('readCard').reset();
+  el('readCard').hidden=phase!=='blank';
+  el('choices').replaceChildren();
+  el('shareCard').hidden=el('cardError').hidden=true;
+  el('shareCard').querySelector('button').disabled=true;
+  el('withdraw').hidden=phase==='blank';
+  el('withdraw').textContent=phase==='shared'?'Remove from mirror':'Discard';
+  el('cardStatus').textContent=({
+    reading:'Reading your page with Parallel…',
+    check:'Check that the mirror shows your name. Select only lines you approve for public display.',
+    shared:'Shared for this visit. You can remove these lines now.',
+    empty:'No eligible Mosaic lines found. Check the labels and use initials for family members.',
+    error:'Parallel could not read this page. Discard to try again.'
+  })[phase]||'';
+  if(phase==='check')sendCard('review');
+}
+el('readCard').onsubmit=event=>{
+  event.preventDefault();
+  sendCard('preview',{url:el('pageUrl').value.trim(),allowFetch:el('allowFetch').checked});
+};
+const selected=()=>Array.from(el('choices').querySelectorAll('input:checked'),box=>box.value);
+el('shareCard').onchange=()=>el('shareCard').querySelector('button').disabled=!selected().length;
+el('shareCard').onsubmit=event=>{
+  event.preventDefault();
+  sendCard('share',{selected:selected(),allowDisplay:true,receipt});
+};
+el('withdraw').onclick=()=>sendCard('clear');
+addEventListener('pagehide',()=>showCard(null));
 const instructions={
   Connecting:['Connecting','Keep Safari open. The pairing tab will close on its own.'],
   paired:['Paired','Keep Safari open. If the iPad shows a Start button, tap it to begin.'],
@@ -101,6 +195,7 @@ async function update(){
     const response=await fetch('/status',{cache:'no-store'});
     if(!response.ok)throw Error();
     const s=await response.json();
+    showCard(s.participant);
     footer.textContent=footerText;
     el('pair').hidden=!s.code;
     el('live').hidden=!!s.code;
@@ -137,11 +232,12 @@ async function update(){
       last=s.count;when=now;
     }
   }catch{
+    showCard(null);
     el('live').hidden=el('pair').hidden=true;
     footer.textContent='Waiting for the Mac receiver to reconnect…';
     closeReview();
     last=when=0;
-  }finally{setTimeout(update,1000)}
+  }finally{setTimeout(update,cardPhase==='reading'?200:1000)}
 }
 update();
 </script>

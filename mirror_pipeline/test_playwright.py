@@ -18,7 +18,7 @@ from benchmark_playwright import blank_pdf, fixture
 import benchmark_playwright as benchmark
 import check_live_chooser
 
-from mirror_playwright import open_chrome, run_search, trusted
+from mirror_playwright import open_chrome, run_search, search_lens, trusted
 import mirror_reveal as mirror
 from mirror_queue import sha256_image
 from reveal_codex import JobError
@@ -103,7 +103,10 @@ class LocalDesktopTests(unittest.TestCase):
             root = Path(folder).resolve()
             pdf = blank_pdf()
             site = root / 'fixture.html'
-            site.write_text(fixture(pdf))
+            # This fixture stands in for HOME, which must open the actual chooser.
+            site.write_text(fixture(pdf).replace('<main>', '''<main>
+                <input type=text aria-label="Upload file" readonly
+                       onclick="document.querySelector('input[multiple]').click()">'''))
 
             def local(page):
                 self.assertEqual(page.url, site.as_uri())
@@ -138,6 +141,7 @@ class LocalDesktopTests(unittest.TestCase):
                         desktop.search(run)
                     background.assert_not_called()
                     agent.assert_not_called()
+                    self.assertIn('pickerRequested', run.timings)
                     self.assertGreaterEqual(run.timings['pdfReady'], run.timings['pdfVerified'])
                 finally:
                     app.close()
@@ -188,6 +192,57 @@ class PlaywrightTests(unittest.TestCase):
         self.assertEqual(self.report.read_bytes(),self.pdf)
         with self.assertRaises(JobError):
             self.search()
+
+    def test_lens_submits_a_link_once_and_reads_only_visible_publishers_offline(self):
+        image = 'https://example.org/art.jpg'
+        home = """<button aria-label="Search by image" onclick="box.hidden=false">Camera</button>
+            <input type="file" onchange="throw Error('unexpected upload')">
+            <form id="box" hidden action="https://www.google.com/search">
+            <input type="hidden" name="vsrid" value="new"><input name="asset" placeholder="Paste image link">
+            <button>Search</button></form>"""
+        matches = """<main><a href="https://www.google.com/preferences">Options</a>
+            <a hidden href="https://example.org/unrelated">Hidden</a>
+            <a href="https://example.org/article">One</a>
+            <a href="https://www.google.com/url?q=https%3A%2F%2Fexample.net%2Fstory">Two</a>
+            <a href="https://example.org/article">Duplicate</a></main>"""
+        urls = []
+        def serve(route):
+            urls.append(route.request.url)
+            route.fulfill(status=200, content_type='text/html', body=matches if '/search?' in urls[-1] else home)
+        self.page.route('**/*', serve)
+        links = search_lens(self.page, image, lambda: None)
+        self.assertEqual(links, ['https://example.org/article', 'https://example.net/story'])
+        self.assertEqual([u for u in urls if '/search?' in u],
+                         ['https://www.google.com/search?vsrid=new&asset=https%3A%2F%2Fexample.org%2Fart.jpg'])
+
+    def test_lens_empty_search_landing_page_is_never_a_result(self):
+        landing = 'https://www.google.com/search?udm=2&hl=en'
+        home = """<main><a href="https://example.net/old">Trending today</a></main>
+            <button aria-label="Search by image" onclick="box.hidden=false">Camera</button>
+            <form id="box" hidden onsubmit="event.preventDefault(); box.hidden=true;
+                history.replaceState({}, '', '/search?udm=2&changed=1');
+                setTimeout(() => location.href='/search?vsrid=new', 400)">
+            <input placeholder="Paste image link"><button>Search</button></form>"""
+        requests = []
+        def serve(route):
+            url = route.request.url
+            requests.append(url)
+            content = home if url == landing else '<main><a href="https://example.org/new">Found</a></main>'
+            route.fulfill(status=200, content_type='text/html', body=content)
+        self.page.route('**/*', serve)
+        with patch('mirror_playwright.LENS_HOME', landing):
+            self.assertEqual(search_lens(self.page, 'https://example.org/photo.jpg', lambda: None),
+                             ['https://example.org/new'])
+        self.assertEqual(requests.count('https://www.google.com/search?vsrid=new'), 1)
+
+    def test_lens_rejects_preexisting_query_before_filling_the_box(self):
+        self.page.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html', body="""
+            <script>history.replaceState({}, '', '/search?q=somebody')</script>
+            <button aria-label="Search by image">Camera</button>
+            <input placeholder="Paste image link">"""))
+        with self.assertRaisesRegex(JobError, 'empty Google Images'):
+            search_lens(self.page, 'https://example.org/photo.jpg', lambda: None)
+        self.assertEqual(self.page.locator('input').input_value(), '')
 
     def test_public_chooser_opens_as_soon_as_ready_and_declines_cookies(self):
         self.page.set_content('''<main>

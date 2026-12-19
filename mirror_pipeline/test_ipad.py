@@ -227,6 +227,9 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
         # A failed page, an exact image with no credit, an empty source list,
         # then a real credit. Only that credit can end the search.
         with (patch('reveal_codex.find_sources', return_value=[]),
+              patch('reveal_codex.review_sources', return_value=dict(
+                  name=NAME, quote=NAME, source=PROFILE, confidence='high',
+                  ambiguity='', linkage='Exact credit')) as review,
               patch('reveal_codex.read_source', return_value=dict(EMPTY, identity=EMPTY, findings=[])),
               patch('reveal_codex.discover', return_value=dict(identity=dict(name=NAME), findings=[])),
               patch('reveal_sources.get_html', side_effect=[ValueError('rejected'), (CLUB, PAGE),
@@ -249,6 +252,8 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(receiver.retry.is_set())
                     self.assertFalse(receiver.frames.failed_visit)
                 else:
+                    self.assertEqual(review.call_count, 1)
+                    self.assertEqual(review.call_args.args[2], 'gpt-6.3-astra')
                     self.assertEqual(view['name'], NAME)
                     self.assertFalse(receiver.retry.is_set())
                     self.assertFalse(receiver.frames.failed_visit)
@@ -595,6 +600,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             receiver.submit(first, time.monotonic())
             receiver.submit(first, time.monotonic())
             self.assertEqual(first.consent['source'], 'verbal consent')
+            self.assertTrue(first.consent['googleLens'])
             self.assertTrue(first.consent['chrome'])
             self.assertEqual(launch.call_count, 1)
             app.end(first)

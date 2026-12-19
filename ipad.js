@@ -5,6 +5,7 @@ const lens=$('#lens'), toggle=$('#toggle');
 const windowControls=$('#window-controls'), resume=$('#resume');
 const params=new URLSearchParams(location.search);
 const legacyPreview=params.get('preview')==='1';
+const macMode=location.hostname==='127.0.0.1'&&document.documentElement.dataset?.macMode;
 const progress=$('#progress');
 const linkTimeout=30000;
 const stages={
@@ -58,8 +59,18 @@ function showCamera(show){
 }
 toggle.onclick=()=>showCamera(!document.body.classList.contains('preview'));
 const next=$('#next'), label=$('#next span'), cancel=$('#cancel'), error=$('#error');
-const liveNotice='Get verbal consent before entry. Each visit can send up to four photos to PimEyes and display a name and public findings, including on return. The operator can review each upload on the Mac for 2 minutes. Matches can be wrong.';
+const liveNotice='Get verbal consent before entry. Each visit can send up to four photos to PimEyes, send public report image links to Google Lens and display a name and public findings, including on return. The Mac saves each selected photo for 24 hours for review, even with no match. Matches can be wrong.';
 const startLabels={'live':'Start live','camera-demo':'Start rehearsal','local':'Start diagnostics'};
+function macSetup(){
+  $('#key').hidden=true;
+  $('h1').textContent='Mac camera';
+  $('header span').textContent=macMode==='live'?'Mac · Live preview':'Mac · Rehearsal';
+  $('#info').textContent=macMode==='live'
+    ?'Check your framing first. Start live enables real searches after a 10-second countdown.'
+    :'Preview the mirror with fictional results. No uploads or live searches.';
+  label.textContent='Start camera';
+}
+if(macMode)macSetup();
 const installed=()=>navigator.standalone||matchMedia('(display-mode: standalone)').matches;
 const full=()=>installed()||document.fullscreenElement||document.webkitFullscreenElement;
 if(installed()){
@@ -96,7 +107,7 @@ portrait();
 function clean(code){return code.toUpperCase().replace(/[\s-]/g,'')}
 function fill(code){input.value=code.match(/.{1,4}/g)?.join(' ')||''}
 let scanned=null;
-if(location.hash){
+if(!macMode&&location.hash){
   const code=clean(location.hash.slice(1));
   history.replaceState(null,'',location.pathname+location.search);
   if(/^[A-Z2-7]{24}$/.test(code)){
@@ -179,6 +190,7 @@ function fail(text,reason){
   $('header span').textContent='Wireless mirror';
   error.textContent=text; error.hidden=!text;
   next.disabled=false; label.textContent='Start camera';
+  if(macMode)macSetup();
 }
 function waitForIce(pc){
   if(pc.iceGatheringState==='complete')return;
@@ -190,15 +202,18 @@ function waitForIce(pc){
   });
 }
 async function preview(s){
-  const code=clean(input.value), host=address(code);
+  const code=macMode?'':clean(input.value);
   if(!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection)
-    throw Error('Open this page in Safari over HTTPS to use the camera.');
-  s.origin='http://'+host+':8879';
-  if(scanned?.code===code){
+    throw Error(macMode?'Open the local preview in Google Chrome.':'Open this page in Safari over HTTPS to use the camera.');
+  s.origin=macMode?location.origin:'http://'+address(code)+':8879';
+  if(macMode){
+    s.requested=macMode;
+    s.windowed=true;
+  }else if(scanned?.code===code){
     s.requested=scanned.mode;
     $('#key').hidden=true;
     $('h1').textContent='Get ready';
-    $('#info').textContent='Tap Allow if Safari asks. Your preview stays on this iPad until you tap Start.';
+    $('#info').textContent=s.requested==='live'?liveNotice:'Tap Allow if Safari asks. Your preview stays on this iPad until you tap Start.';
   }
   next.disabled=true; cancel.hidden=false; error.hidden=true;
   label.textContent='Opening camera…';
@@ -208,18 +223,25 @@ async function preview(s){
     if(s!==current||s.stream)return;
     s.retryCamera=true;
     label.textContent='Retry camera'; next.disabled=false;
-    $('#info').textContent='Tap Allow if Safari asks. Otherwise close other camera tabs and tap Retry camera.';
+    $('#info').textContent=macMode?'Allow camera access in Chrome and macOS, or click Retry camera.':
+      'Tap Allow if Safari asks. Otherwise close other camera tabs and tap Retry camera.';
   },5000);
   const constraints={facingMode:{ideal:'user'}};
   if(!s.simple)Object.assign(constraints,{width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30,max:30}});
+  if(macMode&&!s.simple&&navigator.mediaDevices.enumerateDevices){
+    const devices=await navigator.mediaDevices.enumerateDevices();
+    const builtIn=devices.find(d=>d.kind==='videoinput'&&/MacBook|FaceTime HD|Built.in/i.test(d.label));
+    if(builtIn?.deviceId)constraints.deviceId={ideal:builtIn.deviceId};
+    if(current!==s)return;
+  }
   const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:constraints});
   if(s!==current){stream.getTracks().forEach(t=>t.stop());return}
   clearTimeout(s.timer);
   s.stream=stream; s.retryCamera=false; next.disabled=true;
   const track=stream.getVideoTracks()[0];
   const {width,height,facingMode}=track?.getSettings()||{};
-  if(!track || (facingMode && facingMode!=='user'))throw Error('Safari did not open the front camera. Tap Start camera to try again.');
-  track.onended=()=>{if(current===s)fail('Camera stopped. Scan the latest code to reconnect.','camera')};
+  if(!track || (!macMode&&facingMode && facingMode!=='user'))throw Error(macMode?'No camera track available.':'Safari did not open the front camera. Tap Start camera to try again.');
+  track.onended=()=>{if(current===s)fail(macMode?'Camera stopped. Click Start camera to reconnect.':'Camera stopped. Scan the latest code to reconnect.','camera')};
   label.textContent='Starting preview…';
   s.timer=setTimeout(()=>{
     if(s===current)fail('The preview did not finish starting. Close other camera tabs and tap Start camera.');
@@ -227,7 +249,10 @@ async function preview(s){
   video.srcObject=stream; video.hidden=false;
   $('canvas').hidden=true; $('#key').hidden=true;
   $('h1').textContent=s.requested?'Ready?':'Check framing';
-  if(s.requested){
+  if(macMode){
+    $('header span').textContent=track.label||'Mac preview';
+    $('#info').textContent=macMode==='live'?liveNotice:'Fictional results only. No searches.';
+  }else if(s.requested){
     $('header span').textContent='Local preview';
     $('#info').textContent='Start sends video to your Mac over Wi-Fi. '+(s.requested==='live'
       ?liveNotice:s.requested==='local'?'Camera checks only. No searches.':'Fictional results only. No searches.');
@@ -242,16 +267,16 @@ async function preview(s){
   pc.addTransceiver(track,{direction:'sendonly',streams:[stream],sendEncodings:[{scaleResolutionDownBy:scale}]});
   const ch=s.channel=pc.createDataChannel('mosaic');
   pc.onconnectionstatechange=()=>{
-    if(current===s && ['failed','closed'].includes(pc.connectionState))fail('Connection lost. Scan the new code on the Mac.');
+    if(current===s && ['failed','closed'].includes(pc.connectionState))fail(macMode?'Connection lost. Click Start camera to reconnect.':'Connection lost. Scan the new code on the Mac.');
   };
-  ch.onclose=()=>{if(current===s)fail('The video link closed. Check the Mac for details and scan its new QR code.')};
+  ch.onclose=()=>{if(current===s)fail(macMode?'Video stopped. Click Start camera to reconnect.':'The video link closed. Check the Mac for details and scan its new QR code.')};
   ch.onopen=()=>{
     if(current!==s)return;
     ch.send('{"action":"ping"}');
     s.last=Date.now();
     s.pings=setInterval(()=>{
       if(current!==s)return;
-      if(Date.now()-s.last>=linkTimeout)return fail('No update from the Mac for 30 seconds. Scan its new QR code.','timeout');
+      if(Date.now()-s.last>=linkTimeout)return fail(macMode?'No update for 30 seconds. Check Terminal.':'No update from the Mac for 30 seconds. Scan its new QR code.','timeout');
       if(ch.readyState==='open')ch.send('{"action":"ping"}');
     },900);
   };
@@ -292,8 +317,10 @@ async function preview(s){
   });
   await pc.setLocalDescription(await pc.createOffer());
   await waitForIce(pc);
-  s.key=await makeKey(code);
-  s.payload=await encrypt(s.key,pc.localDescription.sdp);
+  if(!macMode){
+    s.key=await makeKey(code);
+    s.payload=await encrypt(s.key,pc.localDescription.sdp);
+  }
   s.html=(await html).replace('<script>','<script src="ipad-display.js?v=7"></script><script>');
   if(current!==s)return;
   clearTimeout(s.timer);
@@ -319,6 +346,7 @@ async function enterMirror(s,automatic=false){
       if(!automatic){
         s.windowed=true;
         error.hidden=false;
+        if(macMode){updateWindowControls();return}
         error.textContent='Safari declined full screen. Use a regular iPad Safari window, or continue with the toolbar.';
         label.textContent='Continue in Safari';
         return;
@@ -365,10 +393,29 @@ window.mosaicDisplay=receive=>{
     if(s===current && s.channel.readyState==='open')s.channel.send(JSON.stringify(data));
   };
 };
+async function connectMac(s){
+  const unavailable='Could not start the Mac preview. Check Terminal and try again.';
+  try{
+    if(s.requested==='live')$('#info').textContent='Allow the connection in Chrome if prompted. Keep this window visible.';
+    const state=await fetch('/status',{cache:'no-store'});
+    if(!state.ok)throw Error(unavailable);
+    const {code}=await state.json();
+    if(!code)throw Error('A local preview is already running. Disconnect it first.');
+    s.key=await makeKey(code);
+    const body=await encrypt(s.key,s.pc.localDescription.sdp);
+    if(s!==current)return;
+    const response=await fetch('/pair',{method:'POST',body});
+    if(s!==current)return;
+    if(!response.ok)throw Error(response.status===503?'Chrome is not ready. Check debugging and the PimEyes sign-in.':unavailable);
+    s.timer=setTimeout(()=>{if(s===current)fail(unavailable)},linkTimeout);
+    await acceptAnswer(s,await response.text());
+  }catch(e){if(s===current)fail(e instanceof Error?e.message:unavailable)}
+}
 function connect(s){
   next.disabled=true; label.textContent='Connecting…';
   s.startRequested=!!s.requested;
-  s.popup=window.open(s.origin+'/pair#'+s.payload,'mosaic-pair','popup,width=440,height=300');
+  if(macMode)return connectMac(s);
+  s.popup=window.open(s.origin+'/pair?notice=24h#'+s.payload,'mosaic-pair','popup,width=440,height=300');
   // iPadOS may open the LAN pairing page in a separate Safari window
   // without an opener. That page can still return the encrypted reply by hand.
   if(installed())reply.hidden=false;
@@ -385,7 +432,7 @@ async function acceptAnswer(s,encrypted){
     if(current!==s)return;
     clearReply();
     await s.pc.setRemoteDescription({type:'answer',sdp});
-  }catch{if(current===s)fail('Pairing failed. Scan the newest QR code on your Mac.')}
+  }catch{if(current===s)fail(macMode?'Could not connect. Click Start camera to retry.':'Pairing failed. Scan the newest QR code on your Mac.')}
 }
 answer.oninput=()=>{
   if(!reply.hidden && current?.key && answer.value.trim())return acceptAnswer(current,answer.value.trim());
@@ -400,8 +447,8 @@ function prepareCamera(simple=false){
   const s=current={simple};
   preview(s).catch(e=>{
     if(current!==s)return;
-    if(e.name==='NotAllowedError')fail('Allow camera access in Safari and try again.');
-    else if(e.name==='NotFoundError'||e.name==='OverconstrainedError')fail('No front camera found. Open this link on the iPad.');
+    if(e.name==='NotAllowedError')fail(macMode?'Allow camera access in Chrome and macOS, then try again.':'Allow camera access in Safari and try again.');
+    else if(e.name==='NotFoundError'||e.name==='OverconstrainedError')fail(macMode?'No camera found. Check the camera settings in Chrome.':'No front camera found. Open this link on the iPad.');
     else fail(e.message||'Could not start video. Please try again.');
   });
 }
@@ -410,14 +457,14 @@ $('form').onsubmit=e=>{
   if(next.disabled)return;
   if(current?.retryCamera){fail('');prepareCamera(true);return}
   if(current?.paired){enterMirror(current);return}
-  if(current?.payload){connect(current);return}
+  if(current?.payload||(macMode&&current?.html)){connect(current);return}
   if(!current)prepareCamera();
 };
 cancel.onclick=$('#disconnect').onclick=()=>fail('');
 addEventListener('pagehide',()=>fail('','page'));
 document.addEventListener('visibilitychange',()=>{
   if(pendingScan&&!document.hidden)prepareCamera();
-  if(current?.active && document.hidden)fail('Camera paused. Scan the latest code on the Mac to resume.','hidden');
+  if(current?.active && document.hidden)fail(macMode?'Camera stopped while hidden. Click Start camera to resume.':'Camera paused. Scan the latest code on the Mac to resume.','hidden');
   if(current?.pendingStart)startWhenVisible(current);
 });
 // Only an explicit scan with a complete code and known mode opens a preview.

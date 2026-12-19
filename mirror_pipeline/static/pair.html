@@ -7,9 +7,11 @@
 <style>
 body{margin:0;background:#0b0b0b;color:#fafafa;min-height:100dvh;display:grid;place-items:center;align-content:center;font:500 21px/1.3 Helvetica,Arial,sans-serif;letter-spacing:-.04em}
 p{max-width:26em;margin:8vw}
+button{font:inherit;border:0;border-radius:8px;background:white;color:black;padding:12px 22px;cursor:pointer}
 textarea{width:80vw;max-width:36em;font:16px monospace;padding:12px;background:#191919;color:white;border:1px solid #555}
 </style>
 <p>Connecting to your Mac…</p>
+<button hidden>Continue pairing</button>
 <textarea hidden readonly aria-label="Pairing reply" rows="3"></textarea>
 <script>
 (async()=>{
@@ -20,8 +22,16 @@ textarea{width:80vw;max-width:36em;font:16px monospace;padding:12px;background:#
   const target='https://p3rciv3l.github.io';
   const status=document.querySelector('p');
   if(!payload){
+    document.querySelector('button').hidden=true;
     status.textContent='Return to Mosaic in Safari and allow pop-ups to connect.';
     return;
+  }
+  const proceed=document.querySelector('button');
+  if(!proceed.hidden){
+    status.textContent='Updated live notice. The 2-minute limit applies only to dashboard previews. The Mac saves each photo selected for PimEyes for 24 hours, even with no match. Mosaic can send a public report image link to Google Lens. Get verbal consent before anyone enters view.';
+    await new Promise(resolve=>{proceed.onclick=resolve});
+    proceed.hidden=true;
+    status.textContent='Connecting to your Mac…';
   }
   try {
     const response=await fetch('/pair',{method:'POST',body:payload});

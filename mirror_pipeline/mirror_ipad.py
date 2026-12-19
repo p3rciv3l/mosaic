@@ -25,18 +25,26 @@ from qrcode.image.svg import SvgPathImage
 
 from mirror_foreground import PhotoRetry
 from mirror_reveal import MAX_ATTEMPTS, Installation, background, settings, warm_reader
+from mirror_parallel import ParticipantReview
 from reveal_codex import JobError
 from mirror_terminal import Console, log
+from mirror_uploads import open_archive, record_upload
 
 SITE = 'https://p3rciv3l.github.io/mosaic/?v=19'
 START_DELAY = 10
 LINK_TIMEOUT = 30
 PORT = 8879
+MAC_PORT = 8880
 STATIC = Path(__file__).resolve().with_name('static')
+MAC_ASSETS = ('ipad.js', 'ipad.css', 'ipad-display.js', 'mosaic.svg', 'mosaic-180.png',
+              'mosaic.webmanifest', 'mirror_pipeline/static/reveal.html',
+              'mirror_pipeline/static/waterfall-preview.html')
 PAIR_TTL = 15 * 60
 OPERATOR_TIMINGS = ('selected', 'pickerRequested', 'pickerTimedOut', 'fileSelected',
                     'startTimedOut', 'searchStarted', 'resultsVisible', 'reportRequested', 'pdfVerified',
-                    'report', 'firstScout', 'firstSource', 'firstDiscovery', 'firstFactPainted')
+                    'report', 'firstScout', 'firstSource', 'lensStarted', 'lensFinished',
+                    'astraStarted', 'astraReviewed', 'astraApproved', 'astraFailed', 'astraUnresolved',
+                    'firstDiscovery', 'firstFactPainted')
 
 
 def prepare_detectors():
@@ -75,6 +83,15 @@ def check_setup():
         'test_research_latency.SchedulingTests.test_one_good_source_launches_eight_and_a_line_arrives_before_the_rest',
         'test_continuous_research',
         'test_source_recovery',
+        'test_astra',
+        'test_lens',
+        'test_mac',
+        'test_session_browser.SessionBrowserTests.test_lens_uses_only_the_authorized_report_url_on_one_separate_tab',
+        'test_session_browser.SessionBrowserTests.test_google_challenge_pauses_only_lens_for_the_rest_of_the_session',
+        'test_session_browser.SessionBrowserTests.test_disconnected_chrome_before_new_visit_gets_a_fresh_tab_and_no_repeat',
+        'test_session_browser.SessionBrowserTests.test_lost_connection_during_submission_never_replays_the_photo',
+        'test_session_browser.SessionBrowserTests.test_departure_while_waiting_for_chrome_aborts_before_upload',
+        'test_session_browser.SessionBrowserTests.test_refused_reconnect_does_not_spam_permission_requests',
     ])
     if not unittest.TextTestRunner(buffer=True).run(checks).wasSuccessful():
         raise SystemExit('Local checks failed.')
@@ -125,17 +142,12 @@ class RecentUploads:
         self.rows = []
         self.closed = False
 
-    def add(self, visit, attempt, photo, hashes):
-        try:
-            jpeg = photo.read_bytes()
-        except OSError:
-            log('REVIEW', 'Photo unavailable after selection.')
-            return
-        if not jpeg.startswith(b'\xff\xd8\xff') or hashes != [hashlib.sha256(jpeg).hexdigest()]:
-            log('REVIEW', 'Skipped an unverified photo.')
-            return
+    def add(self, visit, attempt, photo, hashes, *, archive=None):
         with self.lock:
             if self.closed:
+                return
+            jpeg = record_upload(visit, attempt, photo, hashes, archive=archive)
+            if not jpeg or not jpeg.startswith(b'\xff\xd8\xff'):
                 return
             at = int(time.time() * 1000)
             self.rows.append((time.monotonic() + self.lifetime, dict(
@@ -377,7 +389,7 @@ class WirelessVisit:
                 return
             if self.uploads:
                 number = self.visit_count + int(app.attempt == 1)
-                run.on_upload = partial(self.uploads.add, number, app.attempt)
+                run.on_upload = partial(self.uploads.add, number, app.attempt, archive=app.archive)
             app.start(dict(id=run.id, agreed=True, chrome=True), display=self.display,
                       prearranged=True)
             self.submissions += 1
@@ -414,6 +426,7 @@ class WirelessVisit:
                 self.painted = self.last_visit = None
                 self.last_outcome = ''
         if run and self.progress.get('reason') == 'handoff':
+            run.clear_review()
             view = dict(phase='handoff', visit=run.id)
         view['mode'] = app.args.mode
         self.restored = view.get('flash', 0)
@@ -574,11 +587,16 @@ class WirelessVisit:
 class Station:
     def __init__(self, host, diagnostic=False, live_app=None, preview=False):
         self.host = host
+        self.mac = host == '127.0.0.1'
+        self.preparing = False
+        self.chrome_ready = not self.mac
+        self.port = MAC_PORT if self.mac else PORT
         self.preview = preview
         # The QR labels the Start button before connecting. The paired Mac
         # must still confirm the same mode before the iPad can arm a visit.
         mode = 'live' if live_app else 'local' if diagnostic else 'camera-demo'
-        self.site = f'{SITE}&mode={mode}' + ('&preview=1' if preview else '')
+        self.site = f'http://{host}:{self.port}/' if self.mac else (
+            f'{SITE}&mode={mode}' + ('&preview=1' if preview else ''))
         self.diagnostic = diagnostic
         self.live_app = live_app
         self.uploads = RecentUploads() if live_app else None
@@ -592,21 +610,66 @@ class Station:
         self.expiry = time.monotonic() + PAIR_TTL
         self.stamp = secrets.token_hex(8)
 
+    def mac_app(self):
+        """Serve the checked-out camera UI and signaling on loopback only."""
+        if not self.mac:
+            raise ValueError('The laptop preview requires loopback.')
+        app = web.Application(middlewares=[no_cache], client_max_size=32768)
+        app.router.add_get('/', self.mac_page)
+        for name in MAC_ASSETS:
+            app.router.add_get('/' + name, self.mac_page)
+        app.router.add_get('/status', self.operator)
+        app.router.add_post('/pair', self.pairing)
+        app.on_shutdown.append(self.shutdown)
+        return app
+
+    async def mac_page(self, request):
+        if request.headers.get('Host') != f'{self.host}:{self.port}' or request.remote != self.host:
+            raise web.HTTPForbidden()
+        root = STATIC.parents[1]
+        if request.path == '/':
+            mode = 'live' if self.live_app else 'camera-demo'
+            html = (root / 'index.html').read_text().replace('<html lang="en">',
+                f'<html lang="en" data-mac-mode="{mode}">').replace('Mosaic · iPad', 'Mosaic · Mac')
+            return web.Response(text=html, content_type='text/html')
+        return web.FileResponse(root / request.path[1:])
+
     async def pairing(self, request):
-        if request.headers.get('Host') != f'{self.host}:{PORT}':
+        if request.headers.get('Host') != f'{self.host}:{self.port}' or (
+                self.mac and request.remote != self.host):
             raise web.HTTPForbidden()
         if request.method == 'GET':
-            return web.Response(text=(STATIC / 'pair.html').read_text(), content_type='text/html')
-        if request.headers.get('Origin') != f'http://{self.host}:{PORT}':
+            html = (STATIC / 'pair.html').read_text()
+            # Cached iPad pages promised only two minutes. Correct that on
+            # the Mac-served pairing page before forwarding their live offer.
+            if self.live_app and request.query.get('notice') != '24h':
+                html = html.replace('<button hidden>', '<button>')
+            return web.Response(text=html, content_type='text/html')
+        if request.headers.get('Origin') != f'http://{self.host}:{self.port}':
             raise web.HTTPForbidden()
         raw = await request.text()
-        if self.finished.is_set() or self.visit is not None or time.monotonic() >= self.expiry:
+        if self.preparing or self.finished.is_set() or self.visit is not None or time.monotonic() >= self.expiry:
             raise web.HTTPConflict()
         code = self.code
         try:
             offer = unseal(code, raw, b'offer')
         except (ValueError, InvalidTag):
             raise web.HTTPForbidden() from None
+        if self.live_app and not self.chrome_ready:
+            self.preparing = True
+            try:
+                log('CHROME', 'Allow the connection in regular Chrome if prompted.')
+                await asyncio.to_thread(self.live_app.session.prepare, self.live_app.shutdown)
+                self.chrome_ready = True
+            except (JobError, OSError) as exc:
+                from mirror_playwright import SessionBrowser
+                log('CHROME', f'Could not prepare Chrome. {exc}')
+                self.live_app.session = SessionBrowser(self.live_app.args.downloads)
+                raise web.HTTPServiceUnavailable() from None
+            finally:
+                self.preparing = False
+            if self.finished.is_set() or request.transport is None or code != self.code:
+                raise web.HTTPConflict()
         visit = self.visit = WirelessVisit(self.diagnostic, self.live_app, self.preview, self.uploads)
         self.rotate()  # an old offer cannot be replayed, even after a disconnect
         try:
@@ -641,8 +704,8 @@ class Station:
             self.rotate()
             self.last_disconnect = visit.disconnect_reason or 'iPad disconnected.'
             detail = ' Chrome stays attached.' if keep_session else ''
-            log('SESSION', f'{self.last_disconnect} Last stage {visit.status}.'
-                f'{detail} Scan the fresh QR to reconnect.')
+            again = 'Click Start camera to reconnect.' if self.mac else 'Scan the fresh QR to reconnect.'
+            log('SESSION', f'{self.last_disconnect} Last stage {visit.status}.{detail} {again}')
 
     async def shutdown(self, app):
         self.finished.set()
@@ -654,8 +717,19 @@ class Station:
             await self.task
 
     async def operator(self, request):
-        if request.headers.get('Host') != f'127.0.0.1:{PORT}' or request.remote != '127.0.0.1':
+        if request.headers.get('Host') != f'127.0.0.1:{self.port}' or request.remote != '127.0.0.1':
             raise web.HTTPForbidden()
+        if request.path == '/participant':
+            if (request.headers.get('Origin') != f'http://127.0.0.1:{PORT}'
+                    or request.content_type != 'application/json'):
+                raise web.HTTPForbidden()
+            try:
+                data = await request.json()
+            except ValueError:
+                raise web.HTTPBadRequest() from None
+            if not isinstance(data, dict):
+                raise web.HTTPBadRequest()
+            return web.json_response(self.participant(data))
         if not self.visit and time.monotonic() >= self.expiry:
             self.rotate()
         if request.path == '/uploads':
@@ -668,7 +742,8 @@ class Station:
             if self.live_app:
                 html = html.replace('<details id="uploads" hidden>', '<details id="uploads">')
                 html = html.replace('Wireless rehearsal', 'Live visits').replace(
-                    'Fictional results only.', 'Verbal consent before entry. Up to four automatic searches per visit.')
+                    'Fictional results only.', 'Get verbal consent before entry for up to four PimEyes searches, '
+                    'public report image links sent to Google Lens and 24 hours of photo review on this Mac.')
             return web.Response(text=html, content_type='text/html')
         if request.path == '/qr':
             if self.visit:
@@ -677,13 +752,38 @@ class Station:
             return web.Response(body=img.to_string(), content_type='image/svg+xml')
         if not self.visit:
             return web.json_response(dict(code=self.code, stamp=self.stamp, site=self.site,
+                                          status='mac_ready' if self.mac else 'waiting',
                                           disconnected=self.last_disconnect))
-        return web.json_response(self.status())
+        state = self.status()
+        if self.live_app and not self.mac:
+            state['participant'] = self.participant()
+        return web.json_response(state)
+
+    def participant(self, data=None):
+        """Only the local dashboard can request or approve a participant page."""
+        app, visit = self.live_app, self.visit
+        if not app or not visit or visit.done.is_set():
+            if data is not None:
+                raise web.HTTPConflict()
+            return None
+        with app.lock:
+            run = app.current
+            if run and app.owner == visit.display:
+                with run.lock:
+                    if visit.status == 'revealed' and visit.progress.get('reason') != 'handoff':
+                        try:
+                            return ParticipantReview.handle(run, data)
+                        except ValueError:
+                            raise web.HTTPBadRequest() from None
+                    run.clear_review()
+            if data is not None:
+                raise web.HTTPConflict()
+            return None
 
     def status(self):
         visit = self.visit
         if not visit:
-            return {}
+            return dict(status='mac_ready') if self.mac else {}
         frames = visit.frames
         progress = visit.diagnostics()
         if self.live_app:
@@ -699,10 +799,11 @@ class Station:
                                     if task['status'] not in ('queued', 'running', 'done', 'skipped', 'cancelled')]
                         progress['research'] = dict(
                             jobs=pool.jobs, peak=pool.peak_agents,
-                            lines=sum('paintedAt' in fact for fact in run.visible_facts()),
+                            lines=sum('paintedAt' in fact for fact in run.display_rows()),
                             errors=len(failures),
                             sourceRetries=run.source_retries, sourceIssue=run.source_issue,
-                            workerErrors=sum(kind in ('scout', 'name', 'full', 'discovery') for kind in failures))
+                            workerErrors=sum(kind in ('scout', 'name', 'full', 'discovery', 'parallel', 'astra')
+                                             for kind in failures))
         if visit.left:
             progress['reason'] = 'left'
         return dict(size=frames.size, attempts=visit.submissions, outcome=visit.last_outcome,
@@ -723,25 +824,33 @@ async def serve(host, diagnostic, launch, live_app=None, preview=False):
     if live_app:
         # The live installation is shared across iPad connections.
         background(live_app.watch)
-    local = web.Application(middlewares=[no_cache])
-    for path in ('/', '/qr', '/status'):
-        local.router.add_get(path, station.operator)
-    lan = web.Application(middlewares=[no_cache], client_max_size=32768)
-    if live_app:
-        local.router.add_post('/uploads', station.operator)
-    lan.router.add_get('/pair', station.pairing)
-    lan.router.add_post('/pair', station.pairing)
-    lan.on_shutdown.append(station.shutdown)
+    if station.mac:
+        endpoints = [(station.mac_app(), host)]
+    else:
+        local = web.Application(middlewares=[no_cache], client_max_size=8192)
+        for path in ('/', '/qr', '/status'):
+            local.router.add_get(path, station.operator)
+        if live_app:
+            local.router.add_post('/participant', station.operator)
+            local.router.add_post('/uploads', station.operator)
+        lan = web.Application(middlewares=[no_cache], client_max_size=32768)
+        lan.router.add_get('/pair', station.pairing)
+        lan.router.add_post('/pair', station.pairing)
+        lan.on_shutdown.append(station.shutdown)
+        endpoints = [(local, '127.0.0.1'), (lan, host)]
     runners = []
     try:
-        for app, addr in ((local, '127.0.0.1'), (lan, host)):
+        for app, addr in endpoints:
             runner = web.AppRunner(app, access_log=None)
             runners.append(runner)
             await runner.setup()
-            await web.TCPSite(runner, addr, PORT).start()
-        url = f'http://127.0.0.1:{PORT}/'
-        print(f'Mosaic · open {url} on this Mac for the QR code. Ctrl+C stops.', flush=True)
-        if launch:
+            await web.TCPSite(runner, addr, station.port).start()
+        url = f'http://127.0.0.1:{station.port}/'
+        purpose = 'the Mac camera preview' if station.mac else 'the QR code'
+        print(f'Mosaic · open {url} on this Mac for {purpose}. Ctrl+C stops.', flush=True)
+        if launch and station.mac:
+            subprocess.run(['open', '-na', 'Google Chrome', '--args', '--app=' + url], check=True)
+        elif launch:
             subprocess.run(['open', '-a', 'Google Chrome', url], check=True)
         console = Console()
         while not station.finished.is_set():
@@ -762,13 +871,17 @@ if __name__ == '__main__':
     parser.add_argument('--open', action='store_true', help='Show the QR code in regular Chrome')
     parser.add_argument('--preview', action='store_true', help='Show a mirrored camera feed on the iPad for testing')
     parser.add_argument('--address', help='Mac Wi-Fi IPv4 address, automatically detected by default')
+    parser.add_argument('--mac', action='store_true', help='Camera and mirror on this Mac only')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check', action='store_true', help='Verify setup without starting a live visit')
     modes.add_argument('--select-only', action='store_true', help='Show camera diagnostics instead of a reveal')
     modes.add_argument('--live-visits', action='store_true',
                        help='I will obtain verbal consent before each arrival for automatic capture, '
-                            'PimEyes search, public display and in-session redisplay.')
+                            'PimEyes search, Google Lens lookup of public report image links, '
+                            '24-hour local photo review, public display and in-session redisplay.')
     options = parser.parse_args()
+    if options.mac and (options.address or options.select_only):
+        parser.error('--mac uses the local camera preview and a loopback address.')
     try:
         log('SETUP', 'Checking face and body detectors…')
         prepare_detectors()
@@ -784,27 +897,33 @@ if __name__ == '__main__':
     settings(['--source', 'ipad'])
     live = None
     try:
-        ip = ipaddress.IPv4Address(options.address or wifi_address())
-        if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+        ip = ipaddress.IPv4Address('127.0.0.1' if options.mac else options.address or wifi_address())
+        if not options.mac and (ip.is_loopback or ip.is_unspecified or ip.is_multicast):
             raise ValueError('Choose your Mac Wi-Fi address')
         if options.live_visits:
-            live = Installation(settings(['--source', 'ipad', '--live', '--playwright']))
             log('LIVE', 'Obtain verbal consent before anyone enters view. '
                 'Allow the connection in regular Chrome if prompted.')
-            log('REVIEW', 'Tell visitors that each upload can be reviewed on this Mac for 2 minutes.')
-            log('CHROME', 'Connecting to signed-in Chrome and checking PimEyes…')
-            live.session.prepare(live.shutdown)
-            log('CHROME', 'PimEyes ready. Keep Chrome and Terminal open. '
-                'The approved connection stays open across iPad reconnects.')
+            log('LENS', 'Include Google Lens in verbal consent. Only a public image link from each '
+                'verified report can be sent to Google.')
+            log('REVIEW', 'Include 24-hour photo storage on this Mac in consent, even for no matches. '
+                'Run mosaic uploads to review.')
+            live = Installation(settings(['--source', 'ipad', '--live', '--playwright']), archive=open_archive())
+            if not options.mac:
+                log('CHROME', 'Connecting to signed-in Chrome and checking PimEyes…')
+                live.session.prepare(live.shutdown)
+                log('CHROME', 'PimEyes ready. Keep Chrome and Terminal open. '
+                    'The approved connection stays open across iPad reconnects.')
             background(warm_reader)
             log('RESEARCH', f'Up to {live.args.workers} {live.args.model} workers ready. '
-                'Report image links start parallel source checks. A supported name starts discovery.')
-        asyncio.run(serve(str(ip), options.select_only, options.open, live, options.preview))
+                f'One {live.args.browser_model} reviewer checks attribution before display and discovery.')
+        asyncio.run(serve(str(ip), options.select_only, options.open, live, options.preview or options.mac))
     except KeyboardInterrupt:
         pass
     except JobError as exc:
         raise SystemExit(f'Chrome setup stopped. {exc}') from None
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        if options.mac:
+            raise SystemExit(f'Check Chrome and local port {MAC_PORT}. {exc}') from None
         raise SystemExit(f'Check Wi-Fi and port {PORT}. {exc}') from None
     finally:
         if live:

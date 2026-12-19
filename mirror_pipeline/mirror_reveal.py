@@ -3,6 +3,7 @@
 
 import argparse
 from collections import deque
+from functools import partial
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -23,9 +24,11 @@ from mirror_capture import DEFAULT_MODEL, FACE_MODEL
 from mirror_desktop import DesktopTest
 from mirror_download import download, wait_for_pdf
 from mirror_live import current_capture, follow, select_burst
+from mirror_lens import parallel_search
 from mirror_presence import Config
 from mirror_prompt import confirm
 from mirror_queue import sha256_image
+from mirror_uploads import open_archive, record_upload
 import reveal_codex as codex
 from reveal_research import MAX_AGENTS, Research, ShownFacts, Visit
 from reveal_sources import MAX_REPORT, NoSources, Page, read_report, space, warm_reader
@@ -50,8 +53,10 @@ def open_display(url):
 
 
 class Installation:
-    def __init__(self, args):
+    def __init__(self, args, *, archive=None):
         self.args = args
+        self.archive = archive
+        self.upload_count = 0
         self.ready = secrets.token_hex(16)
         self.lock = threading.RLock()
         self.arrival = threading.Condition(self.lock)
@@ -359,6 +364,7 @@ class Installation:
                 run.consent = self.desktop.participant_grant
             else:
                 run.consent = dict(search=True, publicReveal=True, selfTest=self.args.once and not prearranged,
+                                   googleLens=prearranged and self.args.live and bool(self.session),
                                    chrome=bool(self.desktop or self.session), at=launch_time or time.time(),
                                    source=('verbal consent' if prearranged else
                                            'self-test launch' if launch_time is not None else 'switch'))
@@ -506,6 +512,11 @@ class Installation:
                         raise ValueError('Source changed during handoff.')
                     photos = [copy]
             run.photos = [p.resolve() for p in photos]
+            # Wireless visits already have a callback with dashboard visit numbers.
+            if (self.archive is not None and self.args.playwright and not run.demo
+                    and not getattr(run, 'on_upload', None)):
+                self.upload_count += 1
+                run.on_upload = partial(record_upload, self.upload_count, self.attempt, archive=self.archive)
             if run.demo:
                 background(rehearse, run)
             else:
@@ -625,6 +636,9 @@ class Installation:
                 run.scratch.cleanup()
                 run.scratch = None
             research = Research(run, self.args.workers, self.args.model, continuous=self.args.live,
+                                review_model=self.args.browser_model if wireless else None,
+                                image_search=(partial(parallel_search, self.session, self.args.browser_model)
+                                              if wireless and self.session and not self.session.lens_paused else None),
                                 on_unresolved=self.finish_attempt if wireless else None)
             research.begin(leads)
 
@@ -792,7 +806,7 @@ def settings(argv=None):
                              'and reveal my public results automatically on this private test')
     authorization.add_argument('--participant-visit', action='store_true',
                         help='Authorize one pre-arranged visit after the participant opted in to '
-                             'the camera, PimEyes search and public display before launch')
+                             'the camera, PimEyes search, 24-hour local photo review and public display')
     modes.add_argument('--select-only', action='store_true', help='Automatic local camera selection only')
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument('--source', '--camera-device', help='Camera index, video file or stream URL')
@@ -880,7 +894,12 @@ def settings(argv=None):
 
 def main():
     args = settings()
-    app = Installation(args)
+    archive = None
+    if args.playwright and sys.platform == 'darwin':
+        print('Confirm consent before capture. This Mac keeps each photo selected in Chrome '
+              'for operator review for 24 hours, even with no match. Run mosaic uploads to view.', flush=True)
+        archive = open_archive()
+    app = Installation(args, archive=archive)
     hosts = set()
     try:
         for event in (signal.SIGHUP, signal.SIGTERM):

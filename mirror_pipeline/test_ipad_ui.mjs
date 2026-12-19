@@ -70,7 +70,7 @@ function shell(search='?preview=1',hash='',options={}){
     });
     return nodes.get(key);
   }
-  const root={}, document={documentElement:root,body:node('body'),querySelector:node,hidden:!!options.hidden,
+  const root={dataset:{macMode:options.macMode}}, document={documentElement:root,body:node('body'),querySelector:node,hidden:!!options.hidden,
     addEventListener(type,fn){events[type]=fn}};
   root.requestFullscreen=async()=>{document.fullscreenElement=root;events.fullscreenchange()};
   const sent=[],opened=[],requests=[];
@@ -87,10 +87,10 @@ function shell(search='?preview=1',hash='',options={}){
     async setRemoteDescription(description){this.remoteDescription=description}
     close(){}
   }
-  const location={search,hash,pathname:'/mosaic/'};
+  const location={search,hash,pathname:'/mosaic/',hostname:options.macMode?'127.0.0.1':'github.io'};
   const vm=createContext({document,navigator:{mediaDevices,standalone:options.installed},location,RTCPeerConnection,
     history:{replaceState(){location.hash=''}},crypto:webcrypto,btoa,atob,TextDecoder,
-    fetch:async()=>({ok:true,text:async()=>'<script>'}),
+    fetch:options.fetch|| (async()=>({ok:true,text:async()=>'<script>'})),
     window:{addEventListener(type,fn){events[type]=fn},RTCPeerConnection,
       open(url){opened.push(url);return {close(){this.closed=true}}}},
     addEventListener(){},matchMedia:()=>({matches:false}),
@@ -103,6 +103,28 @@ function shell(search='?preview=1',hash='',options={}){
 
 const qr='#'+'A'.repeat(24);
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+test('Mac preview needs no QR, waits for Start live and reconnects without a popup',async()=>{
+  const posts=[];
+  const {run,node,requests,opened}=shell('','',{macMode:'live',fetch:async(path,opts)=>{
+    if(path==='/status')return {ok:true,json:async()=>({code:'A'.repeat(24)})};
+    if(path==='/pair'){posts.push(opts);return {ok:false,status:503}}
+    return {ok:true,text:async()=>'<script>'};
+  }});
+  assert.equal(node('#key').hidden,true);
+  assert.equal(requests.length,0);
+  assert.equal(node('#next span').textContent,'Start camera');
+  await run('preview(current={})');
+  assert.equal(node('#next span').textContent,'Start live');
+  assert.equal(requests.length,1);
+  assert.equal(posts.length,0);
+  await run('connect(current)');
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].method,'POST');
+  assert.equal(opened.length,0);
+  assert.equal(node('#key').hidden,true);
+  assert.match(node('#error').textContent,/Chrome/);
+  assert.equal(node('#next span').textContent,'Start camera');
+});
 test('a pending camera request offers a tap to retry without losing the QR',async()=>{
   const timers=[], requests=[];
   const {run,node,opened}=shell('?v=11&mode=live&preview=1',qr,{
@@ -197,10 +219,11 @@ for(const [mode,title,ready] of [['live','Start live','live-verbal-v2'],['camera
   test('one QR tap connects and starts '+mode+' only when the display loads',async()=>{
     const {run,node,sent,opened,document,events}=await scan(mode);
     assert.equal(node('#next span').textContent,title);
-    if(mode==='live')assert.match(node('#info').textContent,/consent.*four photos.*PimEyes/);
+    if(mode==='live')assert.match(node('#info').textContent,/consent.*four photos.*PimEyes.*24 hours/);
     node('form').onsubmit({preventDefault(){}});
     node('form').onsubmit({preventDefault(){}});
     assert.equal(opened.length,1);
+    assert.match(opened[0],/\/pair\?notice=24h#/);
     const s=run('current');
     const iv=webcrypto.getRandomValues(new Uint8Array(12));
     const cipher=await webcrypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:Buffer.from('answer')},
@@ -253,6 +276,7 @@ test('Home Screen pairing handles a detached Safari reply and never requests ful
   assert.equal(node('#answer').value,'');
   s.channel.onmessage({data:JSON.stringify({mode:'live',phase:'paired',preview:false})});
   assert.equal(node('#next span').textContent,'Start live');
+  assert.match(node('#info').textContent,/24 hours/);
   node('form').onsubmit({preventDefault(){}});
   await tick();
   events.fullscreenchange();
@@ -275,6 +299,23 @@ test('the Mac pairing page gives a detached Home Screen app only the encrypted r
   assert.equal(field.hidden,false);
   assert.equal(field.value,'sealed-answer');
   assert.match(status.textContent,/paste/i);
+});
+
+test('older live pages see the corrected storage notice before the pairing offer leaves Safari',async()=>{
+  const html=readFileSync(new URL('./static/pair.html',import.meta.url),'utf8');
+  const field={hidden:true},button={hidden:false},status={};
+  let requests=0;
+  const vm=createContext({document:{querySelector:key=>({p:status,button,textarea:field})[key]},window:{opener:null},
+    location:{hash:'#sealed-offer'},history:{replaceState(){}},
+    fetch:async()=>{requests++;return {ok:true,text:async()=>'sealed-answer'}}});
+  const paired=runInContext(html.split('<script>')[1].split('</script>')[0],vm);
+  assert.match(status.textContent,/2-minute.*24 hours/);
+  assert.equal(requests,0);
+  button.onclick();
+  await paired;
+  assert.equal(requests,1);
+  assert.equal(button.hidden,true);
+  assert.equal(field.value,'sealed-answer');
 });
 
 test('pairing waits for Safari to return and fullscreen can be resumed without a second session',async()=>{

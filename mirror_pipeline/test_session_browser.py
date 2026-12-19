@@ -138,6 +138,119 @@ class SessionBrowserTests(unittest.TestCase):
         self.context.close.assert_not_called()
         self.assertEqual(self.other.mock_calls, [])
 
+    def test_lens_uses_only_the_authorized_report_url_on_one_separate_tab(self):
+        image = 'https://example.org/picture.jpg'
+        self.session.prepare(self.shutdown)
+        run = self.visit()
+        self.search.return_value = driver.result('downloaded', 'report.pdf')
+        self.session.search(run)
+        run.pdf_hash = 'a' * 64
+        run.timings.update(pdfVerified=1, report=2)
+        run.lens_image = image
+        owned = Mock(url='about:blank')
+        owned.is_closed.return_value = False
+        self.context.new_page.return_value = owned
+        with patch.object(driver, 'search_lens', return_value=['https://example.net/work']) as lookup:
+            with self.assertRaises(JobError):
+                self.session.image_sources(run, image)
+            run.consent['googleLens'] = True
+            with self.assertRaises(JobError):
+                self.session.image_sources(run, 'https://example.com/unrelated.jpg')
+            self.assertEqual(self.session.image_sources(run, image), ['https://example.net/work'])
+            with self.assertRaises(JobError):
+                self.session.image_sources(run, image)
+            self.assertEqual(lookup.call_count, 1)
+            self.assertEqual(lookup.call_args.args[:2], (owned, image))
+            self.assertNotIn(str(run.photos[0]), str(lookup.call_args))
+            owned.close.assert_called_once()
+            self.assertEqual(self.other.mock_calls, [])
+
+    def test_google_challenge_pauses_only_lens_for_the_rest_of_the_session(self):
+        image = 'https://example.org/picture.jpg'
+        self.session.prepare(self.shutdown)
+        owned = Mock(url='about:blank')
+        owned.is_closed.return_value = False
+        self.context.new_page.return_value = owned
+        def blocked(page, link, guard):
+            page.url = 'https://www.google.com/sorry/index?private=1'
+            raise driver.Error('Execution context was destroyed')
+        with patch.object(driver, 'search_lens', side_effect=blocked) as lookup:
+            for _ in range(2):
+                run = self.visit()
+                self.search.return_value = driver.result('downloaded', 'report.pdf')
+                self.session.search(run)
+                run.consent['googleLens'] = True
+                run.pdf_hash, run.lens_image = 'a' * 64, image
+                run.timings['pdfVerified'] = 2
+                self.assertEqual(self.session.image_sources(run, image), [])
+            self.assertEqual(lookup.call_count, 1)
+            self.assertEqual(self.search.call_count, 2)
+            owned.close.assert_not_called()
+            self.assertEqual(self.other.mock_calls, [])
+
+    def test_disconnected_chrome_before_new_visit_gets_a_fresh_tab_and_no_repeat(self):
+        self.session.prepare(self.shutdown)
+        first = self.visit()
+        self.session.search(first)
+        self.browser.is_connected.return_value = False
+        replacement = Mock(contexts=[self.context])
+        replacement.is_connected.return_value = True
+        self.connect.return_value = replacement
+        fresh = Mock(url='about:blank')
+        fresh.is_closed.return_value = False
+        fresh.evaluate.return_value = 'Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36'
+        fresh.goto.side_effect = lambda url, **kwargs: setattr(fresh, 'url', url)
+        fresh.locator.return_value = self.field
+        self.context.new_page.return_value = fresh
+        with self.assertRaises(JobError):
+            self.session.search(first)
+        self.connect.assert_called_once()
+        second = self.visit()
+        self.session.search(second)
+        self.assertEqual(self.connect.call_count, 2)
+        self.assertEqual([c.args[:2] for c in self.search.call_args_list],
+                         [(self.page, first), (fresh, second)])
+        self.page.close.assert_not_called()
+        self.browser.close.assert_not_called()
+
+    def test_lost_connection_during_submission_never_replays_the_photo(self):
+        self.session.prepare(self.shutdown)
+        run = self.visit()
+        def disconnect(*args, **kwargs):
+            self.browser.is_connected.return_value = False
+            raise driver.Error('Chrome disconnected during search')
+        self.search.side_effect = disconnect
+        for _ in range(2):
+            with self.assertRaises(JobError):
+                self.session.search(run)
+        self.search.assert_called_once()
+        self.connect.assert_called_once()
+
+    def test_departure_while_waiting_for_chrome_aborts_before_upload(self):
+        self.session.prepare(self.shutdown)
+        run = self.visit()
+        self.browser.is_connected.return_value = False
+        def reconnect(*args, **kwargs):
+            run.cancel.set()
+            self.browser.is_connected.return_value = True
+            self.page.url = 'about:blank'
+            return self.browser
+        self.connect.side_effect = reconnect
+        with self.assertRaisesRegex(JobError, 'interrupted'):
+            self.session.search(run)
+        self.search.assert_not_called()
+        self.assertEqual(self.connect.call_count, 2)
+
+    def test_refused_reconnect_does_not_spam_permission_requests(self):
+        self.session.prepare(self.shutdown)
+        self.browser.is_connected.return_value = False
+        self.connect.side_effect = driver.Error('Chrome refused connection')
+        for _ in range(2):
+            with self.assertRaises(JobError):
+                self.session.search(self.visit())
+        self.assertEqual(self.connect.call_count, 2)
+        self.search.assert_not_called()
+
     def test_regular_chrome_remote_debugging_toggle_with_no_http_discovery(self):
         port = self.downloads / 'DevToolsActivePort'
         path = '/devtools/browser/12345678-1234-1234-1234-1234567890ab'

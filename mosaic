@@ -1,29 +1,60 @@
 #!/bin/zsh
 # Start the wireless installation in the foreground, or manage this checkout's receiver.
 set -eu
-cd -- "${0:A:h}/mirror_pipeline"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+project="${0:A:h}/mirror_pipeline"
+if [[ "${1:-}" == lens ]]; then
+  shift
+  exec uv run --project "$project" --locked python -Bu "$project/mirror_lens.py" "$@"
+fi
+cd -- "$project"
 
 usage() {
   cat <<'HELP'
 mosaic             Start live visits with a silent iPad display
 mosaic preview     Start live visits with front camera and diagnostics on the iPad
+mosaic local       Try live visits with the Mac camera and preview, no iPad
+mosaic local demo  Try the Mac camera with fictional results and no uploads
+mosaic local status  Check the Mac preview
+mosaic local stop    Stop only the Mac preview
+mosaic lens        Search a public image URL or a saved report in Google Lens
 mosaic --rehearse  Run the local fictional rehearsal
 mosaic check       Verify setup and the research workflow without a live search
 mosaic status      Check the current session
+mosaic uploads     Open the last 24 hours of Chrome selections in Finder
 mosaic stop        End this session and disconnect the iPad
 
 Live modes can send up to four fresh photos per visit to PimEyes.
+Google Lens can receive a public image link from each verified report.
 Verified reports start public research with up to eight parallel workers.
-Obtain verbal consent before anyone enters view. Keep Terminal open.
+Obtain verbal consent including 24-hour storage on this Mac before entry.
+Keep Terminal open.
 HELP
 }
+port=8879
+stop_command='mosaic stop'
+if [[ "${1:-}" == local ]]; then
+  shift
+  port=8880
+  stop_command='mosaic local stop'
+fi
 if (( $# > 1 )); then usage >&2; exit 2; fi
 mode=${1:-live}
+if [[ "$port" == 8880 ]]; then
+  case "$mode" in
+    live) mode=mac ;;
+    demo) mode=mac-demo ;;
+    stop|status|help|--help|-h) ;;
+    *) usage >&2; exit 2 ;;
+  esac
+fi
 case "$mode" in
+  mac) flags=(--mac --live-visits); requested='Mac live preview' ;;
+  mac-demo) flags=(--mac); requested='Mac rehearsal' ;;
   live) flags=(--live-visits); requested='live' ;;
   --preview|preview) flags=(--live-visits --preview); requested='live preview' ;;
   --rehearse|rehearse) flags=(); requested='fictional rehearsal' ;;
+  uploads) exec /usr/bin/python3 -B mirror_uploads.py ;;
   status|stop|check) ;;
   --help|-h|help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
@@ -37,20 +68,22 @@ if [[ "$mode" == check ]]; then
   exec uv run --locked python -Bu mirror_ipad.py --check
 fi
 
-url=http://127.0.0.1:8879/
-pid=$(/usr/sbin/lsof -nP -tiTCP:8879 -sTCP:LISTEN 2>/dev/null || true)
+url="http://127.0.0.1:$port/"
+pid=$(/usr/sbin/lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)
 if [[ -n "$pid" ]]; then
   # Only manage our own Python process, even if another app uses this port.
   if [[ "$pid" != <-> ]] || ! /usr/sbin/lsof -a -d cwd -p "$pid" -Fn 2>/dev/null | grep -Fxq "n$PWD"; then
-    print -u2 'Port 8879 is in use by another process. Nothing was changed.'
+    print -u2 "Port $port is in use by another process. Nothing was changed."
     exit 1
   fi
   process=$(/bin/ps -p "$pid" -o command=)
-  case "$process" in
-    *' mirror_ipad.py --live-visits --preview --open') running='live preview' ;;
-    *' mirror_ipad.py --live-visits --open') running='live' ;;
-    *' mirror_ipad.py --open') running='fictional rehearsal' ;;
-    *) print -u2 'Unrecognized receiver on port 8879. Nothing was changed.'; exit 1 ;;
+  case "$port:$process" in
+    8880:*' mirror_ipad.py --mac --live-visits --open') running='Mac live preview' ;;
+    8880:*' mirror_ipad.py --mac --open') running='Mac rehearsal' ;;
+    8879:*' mirror_ipad.py --live-visits --preview --open') running='live preview' ;;
+    8879:*' mirror_ipad.py --live-visits --open') running='live' ;;
+    8879:*' mirror_ipad.py --open') running='fictional rehearsal' ;;
+    *) print -u2 "Unrecognized receiver on port $port. Nothing was changed."; exit 1 ;;
   esac
   if [[ "$mode" == stop ]]; then
     /bin/kill -INT "$pid"
@@ -58,7 +91,7 @@ if [[ -n "$pid" ]]; then
       if ! /bin/kill -0 "$pid" 2>/dev/null; then print 'Mosaic stopped.'; exit 0; fi
       sleep .1
     done
-    print -u2 'Shutdown requested. Run mosaic status to check.'
+    print -u2 "Shutdown requested. Run ${stop_command%stop}status to check."
     exit 1
   fi
   print "Mosaic is running in $running mode. $url"
@@ -66,12 +99,15 @@ if [[ -n "$pid" ]]; then
     exec .venv/bin/python -Bu mirror_terminal.py "$url" --once
   fi
   if [[ "$requested" != "$running" ]]; then
-    print -u2 "Mode unchanged. To switch to $requested, run mosaic stop first."
+    print -u2 "Mode unchanged. To switch to $requested, run $stop_command first."
     exit 1
   fi
-  print 'Reopening the current dashboard.'
-  print 'Following the running session. Ctrl+C leaves this view. Use mosaic stop to end the session.'
-  /usr/bin/open -a 'Google Chrome' "$url"
+  print "Following the running session. Ctrl+C leaves this view. Use $stop_command to end the session."
+  if [[ "$port" == 8880 ]]; then
+    /usr/bin/open -na 'Google Chrome' --args "--app=$url"
+  else
+    /usr/bin/open -a 'Google Chrome' "$url"
+  fi
   exec .venv/bin/python -Bu mirror_terminal.py "$url"
 fi
 
@@ -79,7 +115,7 @@ if [[ "$mode" == status || "$mode" == stop ]]; then
   print 'Mosaic is stopped.'
   exit 0
 fi
-if (( ${#flags} )); then
+if [[ "$mode" != mac-demo && -n "$requested" && ${#flags} -gt 0 ]]; then
   print 'LIVE · Checking Codex login and regular Chrome. A visit can use up to four searches.'
   if ! command -v codex >/dev/null; then
     print -u2 'Install the Codex CLI and run codex login to enable research.'
@@ -102,7 +138,11 @@ if (( ${#flags} )); then
     fi
   fi
 fi
-print 'Scan the Mac QR code with the iPad on the same Wi-Fi. Keep this window open. Ctrl+C stops Mosaic.'
+if [[ "$port" == 8880 ]]; then
+  print 'Mac preview · Click Start camera to check framing. Keep Terminal open. Ctrl+C stops only this preview.'
+else
+  print 'Scan the Mac QR code with the iPad on the same Wi-Fi. Keep this window open. Ctrl+C stops Mosaic.'
+fi
 # MediaPipe writes this telemetry backoff to native stderr. Preserve camera and app errors.
 exec uv run --locked python -Bu mirror_ipad.py "${flags[@]}" --open \
   2> >(/usr/bin/grep --line-buffered -Ev 'portable_clearcut_uploader\.cc:[0-9]+\] Failed to send to clearcut: FAILED_PRECONDITION: Not valid for uploading until: ' >&2)

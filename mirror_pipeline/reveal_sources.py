@@ -69,6 +69,19 @@ def public_url(raw):
         return ''
 
 
+def lens_image(url):
+    """Only share a public HTTPS report image. Skip signed links and private parameters."""
+    link = public_url(url)
+    if not link or link != url or not link.startswith('https://'):
+        return ''
+    parts = urlsplit(link)
+    if parts.path == '/' or (parts.query and not re.fullmatch(
+            r'(?:id|w|h|width|height|quality|q)=\d+(?:&(?:w|h|width|height|quality|q)=\d+)*',
+            parts.query, re.I)):
+        return ''
+    return link
+
+
 @dataclass(frozen=True)
 class Lead:
     url: str

@@ -35,7 +35,7 @@ MAX_LINES = 6
 FINDINGS = record(identity=IDENTITY, findings={'type': 'array', 'items': FACT})
 
 
-def execute(prompt, schema, cancel, model, timeout, *, chrome=False, web=False):
+def execute(prompt, schema, cancel, model, timeout, *, chrome=False, web=False, parallel_fetch=False):
     if cancel.is_set():
         raise JobError('Cancelled')
     with tempfile.TemporaryDirectory(prefix='mirror-codex-') as tmp:
@@ -55,6 +55,12 @@ def execute(prompt, schema, cancel, model, timeout, *, chrome=False, web=False):
             cmd.append('--ignore-user-config')
             if model == 'gpt-6-luna':
                 cmd.extend(['-c', 'service_tier="priority"'])
+        if parallel_fetch:
+            if chrome or web:
+                raise ValueError('Participant page reads must be isolated.')
+            cmd.extend(['--json', '--disable', 'apps', '--disable', 'shell_tool',
+                        '-c', 'mcp_servers.parallel.url="https://mcp.parallel.ai/mcp?tools=web_fetch"',
+                        '-c', 'mcp_servers.parallel.required=true'])
         cmd.extend(['-c', 'web_search="live"' if web else 'web_search="disabled"', '-'])
         deadline = time.monotonic() + timeout
         # Keep prompts and UI observations out of process arguments and terminal logs.
@@ -62,16 +68,29 @@ def execute(prompt, schema, cancel, model, timeout, *, chrome=False, web=False):
             with tempfile.TemporaryFile() as stdin:
                 stdin.write(prompt.encode())
                 stdin.seek(0)
-                process = subprocess.Popen(cmd, cwd=tmp, stdin=stdin, stdout=subprocess.DEVNULL,
+                env = None
+                if parallel_fetch:
+                    # Use the saved Codex login, even if another app exported API keys.
+                    env = os.environ.copy()
+                    for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'PARALLEL_API_KEY'):
+                        env.pop(key, None)
+                process = subprocess.Popen(cmd, cwd=tmp, stdin=stdin, env=env,
+                                           stdout=subprocess.PIPE if parallel_fetch else subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL, start_new_session=True)
                 try:
                     # Deliver process exit immediately. The bounded wait only
                     # controls how often a pending job checks for cancellation.
                     exited = threading.Event()
+                    events = []
 
                     def wait_for_exit():
-                        process.wait()
-                        exited.set()
+                        try:
+                            if parallel_fetch:
+                                events.append(process.communicate()[0])
+                            else:
+                                process.wait()
+                        finally:
+                            exited.set()
 
                     threading.Thread(target=wait_for_exit, daemon=True).start()
                     while not cancel.is_set():
@@ -92,6 +111,9 @@ def execute(prompt, schema, cancel, model, timeout, *, chrome=False, web=False):
                             process.wait()
                         except ProcessLookupError:
                             pass
+                if parallel_fetch and not process.returncode:
+                    # The tool response is evidence. Never use the model's prose as page text.
+                    return [json.loads(line) for stream in events for line in stream.splitlines()]
             if process.returncode:
                 raise JobError('Codex failed. Check login, model access and usage limits.')
             result = json.loads(output.read_text(encoding='utf-8'))
@@ -215,6 +237,25 @@ accomplishments and titles over general roles.
                'headings': page.headings, 'text': page.text[:4500 if name_only else 16000]}
     return execute(prompt + json.dumps(payload), IDENTITY if name_only else FINDINGS,
                    cancel, model, 30 if name_only else 55)
+
+
+def review_sources(records, cancel, model):
+    """One independent text-only read. No face, search ordering or proposed winner."""
+    prompt = RULES + """
+Audit the subject attribution across these original publisher pages. Read all
+records before deciding. They are unordered and may disagree. The captions
+belong to the report image. Other passages may include false leads. Distinguish
+the pictured subject from a writer, photographer, host, teammate or namesake.
+Never use assumed gender, appearance or the perceived gender of a name. A
+search result, image similarity, a byline or repetition alone proves nothing.
+Prefer an explicit singular subject caption, corroborated by a profile or a
+second publisher. A single unambiguous individual profile is also usable.
+Return only a clearly supported full name, an exact quote including that
+name, and the exact URL from that record. If unclear, if a group is pictured
+without an individual credit or if competing credits cannot be reconciled,
+return uncertain with empty name. Never break a tie by order of appearance.
+"""
+    return execute(prompt + json.dumps(records), IDENTITY, cancel, model, 20)
 
 
 def find_sources(url, topic, cancel, model):
