@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from mirror_live import follow
+from mirror_foreground import PhotoRetry
 from mirror_presence import Config
 
 MAIN = dict(x=.32, y=.26, w=.34, h=.34, frontal=True)
@@ -39,7 +40,7 @@ class ForegroundTests(unittest.TestCase):
     def stream(self, boxes, bodies=(), *, retry_at=None, snapshot=None, pause_until=0,
                timestamps=None, failed=False):
         stop = threading.Event()
-        retry = threading.Event()
+        retry = PhotoRetry()
         frame = np.random.default_rng(1).integers(80, 170, (500, 500, 3), dtype=np.uint8)
         frame[85:160,410:485] = (0, 0, 255)
         frames = iter(enumerate(boxes))
@@ -50,7 +51,7 @@ class ForegroundTests(unittest.TestCase):
             tracker.return_value.rectangles.return_value = faces
             detector.return_value.detect.return_value = bodies(i) if callable(bodies) else list(bodies)
             if i == retry_at:
-                retry.set()
+                retry.schedule(clock.return_value)
             if i == len(boxes)-1:
                 stop.set()
             return clock.return_value, frame
@@ -100,13 +101,22 @@ class ForegroundTests(unittest.TestCase):
         events = self.stream([[left]]*15 + [[right]]*5 + [[left]]*12 + [[right]]*60)
         self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')], ['selected'])
 
+    def test_retry_only_samples_frames_after_three_full_seconds(self):
+        events = self.stream([[MAIN]] * 140, retry_at=18)
+        first, retry = [e for e in events if e[0] in ('selected', 'retake')]
+        self.assertEqual(first[0], 'selected')
+        self.assertLess(first[3], .1)
+        self.assertEqual(retry[0], 'retake')
+        self.assertAlmostEqual(retry[3], 18/30 + 3, places=5)
+        self.assertGreaterEqual(retry[2], 240)
+
     def test_retry_waits_for_a_new_dwell_by_the_tracked_face(self):
         left, right = dict(MAIN,x=.12), dict(MAIN,x=.56)
-        events = self.stream([[left]]*16 + [[right]]*60 + [[left]]*30, retry_at=16)
+        events = self.stream([[left]]*16 + [[right]]*120 + [[left]]*30, retry_at=16)
         self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared','retake')],
                          ['selected', 'retake'])
         retry_pick, = [e for e in events if e[0] == 'retake']
-        self.assertGreaterEqual(retry_pick[3], 76/30 - .001)
+        self.assertGreaterEqual(retry_pick[3], 136/30 - .001)
         self.assertGreaterEqual(retry_pick[2], 240)
 
     def test_retry_expires_after_departure_and_does_not_reselect_the_next_visit(self):
@@ -119,7 +129,7 @@ class ForegroundTests(unittest.TestCase):
         for gap, expected in [(8, ['selected', 'retake']), (24, ['selected', 'cleared', 'selected']),
                               (300, ['selected', 'cleared', 'selected'])]:
             with self.subTest(gap=gap):
-                events = self.stream([[MAIN]]*16 + [[]]*gap + [[MAIN]]*20, retry_at=20)
+                events = self.stream([[MAIN]]*16 + [[]]*gap + [[MAIN]]*120, retry_at=20)
                 self.assertEqual([e[0] for e in events if e[0] in ('selected', 'cleared', 'retake')],
                                  expected)
 

@@ -31,7 +31,7 @@ STAGES = {
     'exhausted': 'All four tries finished. Message stays up until the next visitor.',
     'sending': 'Sending the result. Waiting for the iPad to confirm display.',
     'revealed': 'iPad confirmed the name is on screen.',
-    'retrying': 'Taking the next clear photo.',
+    'retrying': 'Giving the visitor time to move.',
     'recapturing': 'Waiting for a new steady photo of the same visitor.',
     'no_match': 'No usable match.',
     'poor_quality': 'Photo rejected for quality.',
@@ -114,7 +114,8 @@ class Console:
 
         remaining = state.get('remaining', 0)
         if remaining and remaining != self.remaining:
-            log('COUNTDOWN', f'Tracking starts in {remaining} s.')
+            action = 'Next photo' if stage == 'retrying' else 'Tracking starts'
+            log('COUNTDOWN', f'{action} in {remaining} s.')
         self.remaining = remaining
         restored = state.get('restored', 0)
         if restored and restored != self.restored:

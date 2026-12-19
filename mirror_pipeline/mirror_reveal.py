@@ -281,7 +281,7 @@ class Installation:
                 elif phase in ('selected', 'retake'):
                     if phase == 'retake':
                         if (not run or run.phase != 'retrying' or self.attempt >= MAX_ATTEMPTS
-                                or not self.args.retry.is_set()):
+                                or not self.args.retry.ready(self.last_frame)):
                             return
                         self.end(run)
                         self.attempt += 1
@@ -470,10 +470,11 @@ class Installation:
                 run.status('exhausted', outcome)
                 print(f'All {MAX_ATTEMPTS} tries ended without verified information.', flush=True)
                 return
-            run.timings['retryQueued'] = time.monotonic() - run.started
+            now = time.monotonic()
+            run.timings['retryQueued'] = now - run.started
+            self.args.retry.schedule(now)
             run.status('retrying', outcome)
-            self.args.retry.set()
-            print(f'Try {self.attempt} ended ({outcome}). Taking the next clear photo.', flush=True)
+            print(f'Try {self.attempt} ended ({outcome}). Waiting before the next photo.', flush=True)
 
     def fail(self, run, exc):
         if not run.cancel.is_set():

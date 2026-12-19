@@ -23,11 +23,12 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import qrcode
 from qrcode.image.svg import SvgPathImage
 
+from mirror_foreground import PhotoRetry
 from mirror_reveal import MAX_ATTEMPTS, Installation, background, settings, warm_reader
 from reveal_codex import JobError
 from mirror_terminal import Console, log
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=18'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=19'
 START_DELAY = 10
 LINK_TIMEOUT = 30
 PORT = 8879
@@ -61,7 +62,8 @@ def check_setup():
         'test_uploads',
         'test_ipad.PeerTests.test_live_start_waits_ten_seconds_discards_setup_video_and_keeps_pinging',
         'test_ipad.PeerTests.test_wifi_gaps_pause_then_recover_or_timeout_at_thirty_seconds',
-        'test_ipad.PeerTests.test_retry_is_immediate_and_cleared_on_departure',
+        'test_ipad.PeerTests.test_three_second_retry_countdown_and_departure',
+        'test_foreground.ForegroundTests.test_retry_only_samples_frames_after_three_full_seconds',
         'test_ipad.PeerTests.test_four_fresh_attempts_then_wait_for_departure',
         'test_ipad.PeerTests.test_final_source_failure_waits_for_next_person',
         'test_ipad.PeerTests.test_completed_report_without_a_person_retries_even_with_an_exact_image',
@@ -209,7 +211,7 @@ class WirelessVisit:
             ['--source', 'ipad'] + (['--select-only'] if diagnostic else [])))
         args = self.app.args
         self.frames = args.source = WirelessFrames()
-        self.retry = args.retry = threading.Event()
+        self.retry = args.retry = PhotoRetry()
         self.native = False
         self.pending = None
         args.foreground = True
@@ -398,6 +400,8 @@ class WirelessVisit:
             # and the matching acknowledgment before research can revise it.
             with run.lock:
                 view = run.screen()
+                if view.get('phase') == 'retrying':
+                    self.remaining = math.ceil(self.retry.remaining(time.monotonic()))
                 self.timings = {k: run.timings[k] for k in OPERATOR_TIMINGS if k in run.timings}
                 self.painted = run.painted_ms
                 if run.revision:
@@ -421,7 +425,7 @@ class WirelessVisit:
             else:
                 status = 'revealed' if app.args.live else 'Fictional reveal'
                 self.last_outcome = status
-        elif status == 'retrying' and self.retry.is_set():
+        elif status == 'retrying' and not self.remaining and self.retry.is_set():
             status = 'recapturing'
         elif status in ('blocked', 'no_match', 'poor_quality', 'picker_timeout', 'start_timeout',
                         'complete', 'exhausted'):

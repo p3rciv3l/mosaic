@@ -35,7 +35,7 @@ class TerminalTests(unittest.TestCase):
             console.update(dict(code='secret-code'), 0)
             console.update(state, 1)
             console.update(state, 2)
-            console.update(dict(state, status='retrying', retryReason='no_match'), 4)
+            console.update(dict(state, status='retrying', retryReason='no_match', remaining=3), 4)
             state.update(attempt=2, status='research', workers=8, activeWorkers=8,
                          timings={'searchStarted': 1.65, 'pdfVerified': 3.23},
                          research=dict(peak=8, jobs=10, lines=0, errors=0))
@@ -51,6 +51,7 @@ class TerminalTests(unittest.TestCase):
             self.assertNotIn(item, text)
         self.assertEqual(text.count('Search started at +2.64 s'), 1)
         self.assertEqual(text.count('Search started at +1.65 s'), 1)
+        self.assertIn('Next photo in 3 s', text)
         for item in ('30.0 fps', 'attempt 2 of 2', 'No usable match', '8/8 workers active',
                      '+3.40 s', '3 / 10 s', 'Visitor back', 'Previous visit cleared'):
             self.assertIn(item, text)

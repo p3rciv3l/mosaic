@@ -16,7 +16,7 @@ Once the iPad display is ready, Mosaic waits 10 seconds before looking for
 a steady face. Setup frames are discarded. Tracking works with the toolbar
 visible. Each visit can send up to four fresh photos to PimEyes.
 
-For a Home Screen launch, open [Mosaic](https://p3rciv3l.github.io/mosaic/?v=18)
+For a Home Screen launch, open [Mosaic](https://p3rciv3l.github.io/mosaic/?v=19)
 in iPad Safari, choose **Share → Add to Home Screen**, and leave **Open as Web App**
 on if offered. Launch the Mosaic icon and enter the current code from the Mac.
 Tap **Start camera** and **Connect**. If Safari shows a pairing reply, copy it,
@@ -118,7 +118,7 @@ The software cannot check consent or distinguish namesakes.
    overlap. A blocked request is never replayed within the same visit.
 5. Mosaic tries up to four times per person. After a no-match, rejected photo,
    picker or start timeout, or a finished report with no verified name, it
-   takes the next clear photo of the same person without a countdown.
+   waits three seconds for the person to move, then looks for a fresh steady photo.
    A source URL or image alone does not end the search. A supported name stops
    retries and public findings can continue to appear. Departure cancels
    pending retries. An uncertain submission, sign-in prompt, terms change or
@@ -126,7 +126,8 @@ The software cannot check consent or distinguish namesakes.
    After four unsuccessful tries the iPad shows “You are hard to find.” in red
    until the next person arrives. After a failure, a new arrival can start once
    the previous face and torso have both been gone for 0.6 seconds.
-   Preview mode shows the current try, the reason for a retry and departure.
+   Preview mode shows the current try, the reason for a retry, the countdown
+   to the next photo and departure.
 6. Leaving full screen keeps the mirror active. Keep Safari in the foreground.
    A stalled feed or missed check-ins pause new captures. Mosaic allows up to
    30 seconds for either to recover while the channel stays open. Closing the

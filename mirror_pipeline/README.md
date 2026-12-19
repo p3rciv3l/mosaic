@@ -18,7 +18,10 @@
 
 Use `--playwright` for browser searches. Bare `--live` can select the older
 agent driver. Decline optional cookies. Stop on sign-in, new terms, verification,
-ambiguous controls or an uncertain submission. Never replay a submitted photo. Wireless visits allow one new selection after confirmed negative results or confirmed pre-search failures.
+ambiguous controls or an uncertain submission. Never replay a submitted photo.
+Wireless visits allow up to four tries. After a confirmed miss or a retryable
+pre-search failure, tracking continues for three seconds before selection
+of a fresh frame can begin. Departure cancels a pending retry.
 
 One qualifying source can reveal a name. Rank exact image credit first, then
 distinct publisher domains, then a matching heading or Person record. Ties keep

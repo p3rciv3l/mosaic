@@ -10,6 +10,30 @@ from mirror_capture import PersonDetector, jpeg
 from mirror_presence import Person, PresenceGate
 
 
+@dataclass
+class PhotoRetry:
+    """A pending retry tracks departures immediately but only accepts later frames."""
+
+    ready_at: float | None = None
+
+    def schedule(self, now):
+        self.ready_at = now + 3.0
+
+    def clear(self):
+        self.ready_at = None
+
+    def is_set(self):
+        return self.ready_at is not None
+
+    def ready(self, now):
+        deadline = self.ready_at
+        return deadline is not None and now >= deadline
+
+    def remaining(self, now):
+        deadline = self.ready_at
+        return max(0, deadline - now) if deadline is not None else 0
+
+
 @dataclass(frozen=True)
 class Face(Person):
     frontal: bool = True
@@ -202,7 +226,7 @@ def _track(args, stop, update, tracker, bodies):
                 tracking = 'face' if face else 'body' if body_seen else 'away'
                 monitor(None, now-missing if missing is not None else 0, len(faces), tracking)
             last = now
-            if retry is None or not retry.is_set():
+            if retry is None or not retry.ready(now):
                 continue
         if getattr(reader, 'paused', False):
             samples.clear()

@@ -192,17 +192,27 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('30', receiver.disconnect_reason)
             self.assertIn(cause, receiver.disconnect_reason.lower())
 
-    async def test_retry_is_immediate_and_cleared_on_departure(self):
+    async def test_three_second_retry_countdown_and_departure(self):
         receiver = self.receiver()
         app = receiver.app
         app.args.live = True
         run = Visit()
         app.activate(run, receiver.display)
         run.timings['searchStarted'] = 1
-        app.finish_attempt(run, 'no_match')
+        with patch('mirror_reveal.time') as clock, patch('mirror_ipad.time', clock):
+            start = run.started + 2.125
+            clock.monotonic.return_value = start
+            app.finish_attempt(run, 'no_match')
+            for elapsed, remaining in [(0, 3), (1, 2), (2.999, 1), (3, 0)]:
+                clock.monotonic.return_value = start + elapsed
+                self.assertEqual(receiver.display_view(run)['phase'], 'retrying')
+                self.assertEqual(receiver.status, 'retrying' if remaining else 'recapturing')
+                self.assertEqual(receiver.diagnostics()['remaining'], remaining)
+        app.end(run)
+        run = Visit()
+        app.activate(run, receiver.display)
+        app.finish_attempt(run, 'poor_quality')
         self.assertTrue(receiver.retry.is_set())
-        self.assertEqual(receiver.display_view(run)['phase'], 'retrying')
-        self.assertEqual(receiver.diagnostics()['remaining'], 0)
         app.end(run)
         self.assertFalse(receiver.retry.is_set())
         app.finish_attempt(run, 'no_match')
@@ -235,6 +245,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('sourceTitle', view)
                 if i < 4:
                     self.assertEqual(view['phase'], 'retrying')
+                    self.assertEqual(receiver.diagnostics()['remaining'], 3)
                     self.assertTrue(receiver.retry.is_set())
                     self.assertFalse(receiver.frames.failed_visit)
                 else:
@@ -411,6 +422,13 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(run.phase, 'retrying')
                             self.assertTrue(receiver.retry.is_set())
                             receiver.display_view(run)
+                            self.assertEqual(receiver.status, 'retrying')
+                            self.assertEqual(receiver.remaining, 3)
+                            update('retake', [b'early'], 250, time.monotonic()-.25)
+                            self.assertIs(app.current, run)
+                            clock.return_value += 3.25
+                            receiver.last_ping = time.monotonic()
+                            receiver.display_view(run)
                             self.assertEqual(receiver.status, 'recapturing')
                             self.assertEqual(receiver.diagnostics()['retryReason'], outcome)
                     self.assertEqual(run.phase, 'exhausted')
@@ -430,7 +448,8 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                 except Exception as exc:
                     errors.append(exc)
             try:
-                with patch('mirror_reveal.follow', side_effect=simulate), patch('mirror_reveal.background'):
+                with (patch('mirror_reveal.follow', side_effect=simulate), patch('mirror_reveal.background'),
+                      patch('time.monotonic', return_value=app.last_frame) as clock):
                     app.camera(stop)
             finally:
                 app.shutdown.set()

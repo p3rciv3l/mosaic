@@ -300,7 +300,7 @@ test('pairing waits for Safari to return and fullscreen can be resumed without a
   assert.equal(opened.length,1);
 });
 
-test('test overlay counts four tries without a retry countdown',()=>{
+test('preview counts down before each of the three retries',()=>{
   const {run,node}=shell();
   run('current={active:true, live:true, preview:true}');
   run('showProgress(current,{status:"starting",remaining:10})');
@@ -311,6 +311,12 @@ test('test overlay counts four tries without a retry countdown',()=>{
     return node('#visit').textContent+' / '+node('#stage').textContent;
   }
   for(let i=1;i<=3;i++){
+    for(const remaining of [3,2,1]){
+      const data={status:'retrying',attempt:i,limit:4,remaining,retryReason:'no_match'};
+      run('showProgress(current,'+JSON.stringify(data)+')');
+      assert.equal(node('#visit').textContent,'Try '+(i+1)+' of 4');
+      assert.equal(node('#stage').textContent,'No match · Next photo in '+remaining+' s');
+    }
     assert.match(show('recapturing',i),new RegExp('Try '+(i+1)+' of 4 / No match · Hold steady'));
   }
   assert.match(show('exhausted',4),/Waiting for the next person/);

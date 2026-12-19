@@ -35,7 +35,8 @@ function showProgress(s,d){
   if(status==='stalled')label='Connection paused';
   if(retrying){
     label='Try '+(attempt+1)+' of '+limit;
-    detail=(stages[retryReason]||'Try again')+' · Hold steady for a new photo';
+    const prompt=d.remaining?'Next photo in '+d.remaining+' s':'Hold steady for a new photo';
+    detail=(stages[retryReason]||'Try again')+' · '+prompt;
   }
   if(d.tracking==='body')label+=' · Body in view';
   else if(d.tracking==='face')label+=' · Face in view';
