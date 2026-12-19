@@ -16,7 +16,7 @@ Once the iPad display is ready, Mosaic waits 10 seconds before looking for
 a steady face. Setup frames are discarded. Tracking works with the toolbar
 visible. Each visit can send up to two fresh photos to PimEyes.
 
-For a Home Screen launch, open [Mosaic](https://p3rciv3l.github.io/mosaic/?v=15)
+For a Home Screen launch, open [Mosaic](https://p3rciv3l.github.io/mosaic/?v=17)
 in iPad Safari, choose **Share → Add to Home Screen**, and leave **Open as Web App**
 on if offered. Launch the Mosaic icon and enter the current code from the Mac.
 Tap **Start camera** and **Connect**. If Safari shows a pairing reply, copy it,
@@ -26,9 +26,11 @@ camera indicator. Scanning with the Camera app still opens the Safari flow.
 
 Keep Terminal open. It shows pairing, video health, visit and attempt numbers,
 search and PDF timings, research activity, display confirmations and departure.
-A verified report starts source checks. A supported name starts up to eight
-parallel research workers automatically. No match means there is no report
-to research. Closing the iPad tab ends that visit. Leave the Mac running
+The first image and source pair in a verified report starts up to eight Luna
+workers while the Mac reads the original pages. They look for other pages from
+the same publisher. The Mac checks the image links locally and retries transient
+page failures twice. A supported name starts research into public work.
+Closing the iPad tab ends that visit. Leave the Mac running
 and scan its new QR code to reconnect with the same Chrome attachment.
 Use Ctrl+C in the original Terminal or `mosaic stop` to end the session.
 
@@ -120,10 +122,12 @@ The software cannot check consent or distinguish namesakes.
    It stops after two total attempts, on departure, or when a submission is
    uncertain. Verification, new terms, sign-in and report errors stop the run.
    Both live modes show “You are hard to find.” in red for 20 seconds
-   after the last unsuccessful face search or when research finds no supported
-   name. A fresh arrival after the previous face and torso have been gone for
-   0.6 seconds interrupts this message and starts a new visit. Browser and
-   connection errors do not trigger this message.
+   only after a final no-match or photo-quality rejection. A fresh arrival
+   after the previous face and torso have been gone for 0.6 seconds interrupts
+   this message and starts a new visit. Browser and connection errors do not
+   trigger it. The iPad shows “Result found.” while the Mac checks the image
+   link. When the page contains that image, the iPad shows “Image found.” and
+   the public page title if available. A supported name replaces the source.
    The Mac shows each attempt. In preview mode the iPad also shows the reason,
    a 10-second walk-away countdown, and the start of the next visit.
 6. Leaving full screen keeps the mirror active. Keep Safari in the foreground.

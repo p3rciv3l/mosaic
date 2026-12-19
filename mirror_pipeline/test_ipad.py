@@ -192,6 +192,32 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('30', receiver.disconnect_reason)
             self.assertIn(cause, receiver.disconnect_reason.lower())
 
+    async def test_source_result_survives_cleanup_and_clears_without_name_receipt(self):
+        receiver = self.receiver()
+        app = receiver.app
+        app.args.live, app.args.mode = True, 'live'
+        app.displays[receiver.display] = object()
+        run = Visit()
+        app.activate(run, receiver.display)
+        run.consent = {'publicReveal': True}
+        run.phase, run.has_image_result, run.source_title = 'complete', True, 'Studio Club'
+        app.finished_at, app.last_display = 100, 125
+        with patch('mirror_reveal.time') as clock, patch.object(app.shutdown, 'wait', side_effect=[False, True]):
+            clock.monotonic.return_value = 125
+            app.watch()
+        self.assertIs(app.current, run)
+        self.assertEqual(receiver.display_view(run)['sourceTitle'], 'Studio Club')
+        self.assertEqual(receiver.status, 'source_found')
+        self.assertFalse(receiver.frames.failed_visit)
+        with self.assertRaises(ValueError):
+            app.painted(dict(id=run.id), receiver.display)
+        self.assertIsNone(run.painted_ms)
+        receiver.progress['reason'] = 'handoff'
+        self.assertNotIn('sourceTitle', receiver.display_view(run))
+        app.end(run)
+        self.assertIsNone(run.source_title)
+        self.assertNotIn('sourceTitle', receiver.display_view(None))
+
     async def test_retry_waits_at_least_five_seconds_after_confirmed_failure(self):
         receiver = self.receiver()
         app = receiver.app

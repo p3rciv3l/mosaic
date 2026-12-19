@@ -198,8 +198,9 @@ class Installation:
                     if self.finished_at is None:
                         self.finished_at = now
                         print(f'Visit {run.phase}. Timings in seconds except steadyMs {run.timings}', flush=True)
-                    delay = 5 if not run.name else 14
-                    if now - self.finished_at >= delay and (not run.name or not self.args.tracking):
+                    result = bool(run.name) or run.source_title is not None
+                    delay = 14 if result else 5
+                    if now - self.finished_at >= delay and (not result or not self.args.tracking):
                         self.end(run)
 
     def end(self, run):

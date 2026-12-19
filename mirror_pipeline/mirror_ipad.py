@@ -27,7 +27,7 @@ from mirror_reveal import MAX_ATTEMPTS, Installation, background, retry_remainin
 from reveal_codex import JobError
 from mirror_terminal import Console, log
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=15'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=17'
 START_DELAY = 10
 LINK_TIMEOUT = 30
 PORT = 8879
@@ -35,7 +35,7 @@ STATIC = Path(__file__).resolve().with_name('static')
 PAIR_TTL = 15 * 60
 OPERATOR_TIMINGS = ('selected', 'pickerRequested', 'pickerTimedOut', 'fileSelected',
                     'startTimedOut', 'searchStarted', 'resultsVisible', 'reportRequested', 'pdfVerified',
-                    'report', 'firstSource', 'firstDiscovery', 'firstFactPainted')
+                    'report', 'firstScout', 'firstSource', 'firstDiscovery', 'firstFactPainted')
 
 
 def prepare_detectors():
@@ -68,6 +68,8 @@ def check_setup():
         'test_research_latency.ReportTests.test_luna_gets_source_text_and_only_the_matched_credit_without_web_search',
         'test_research_latency.SchedulingTests.test_one_good_source_launches_eight_and_a_line_arrives_before_the_rest',
         'test_continuous_research',
+        'test_source_recovery',
+        'test_ipad.PeerTests.test_source_result_survives_cleanup_and_clears_without_name_receipt',
     ])
     if not unittest.TextTestRunner(buffer=True).run(checks).wasSuccessful():
         raise SystemExit('Local checks failed.')
@@ -420,13 +422,14 @@ class WirelessVisit:
                 self.last_outcome = status
         elif status == 'retrying' and self.retry.is_set():
             status = 'recapturing'
-        elif status in ('blocked', 'no_match', 'poor_quality', 'picker_timeout', 'start_timeout', 'complete'):
+        elif status in ('blocked', 'no_match', 'poor_quality', 'picker_timeout', 'start_timeout',
+                        'complete', 'source_found', 'source_unavailable', 'source_unconfirmed'):
             self.last_outcome = status
         elif not run and self.last_visit and not self.last_outcome:
             self.last_outcome = 'not_shown'
         if status == 'wait_clear' and self.last_outcome and self.last_outcome != 'revealed':
             status = self.last_outcome
-        self.frames.failed_visit = app.args.live and status in ('no_match', 'poor_quality', 'complete')
+        self.frames.failed_visit = app.args.live and status in ('no_match', 'poor_quality')
         if status == 'browser' and run:
             if 'reportRequested' in run.timings:
                 status = 'report_pending'
@@ -693,7 +696,8 @@ class Station:
                             jobs=pool.jobs, peak=pool.peak_agents,
                             lines=sum('paintedAt' in fact for fact in run.visible_facts()),
                             errors=len(failures),
-                            workerErrors=sum(kind in ('name', 'full', 'discovery') for kind in failures))
+                            sourceRetries=run.source_retries, sourceIssue=run.source_issue,
+                            workerErrors=sum(kind in ('scout', 'name', 'full', 'discovery') for kind in failures))
         if visit.left:
             progress['reason'] = 'left'
         return dict(size=frames.size, attempts=visit.submissions, outcome=visit.last_outcome,
@@ -789,7 +793,7 @@ if __name__ == '__main__':
                 'The approved connection stays open across iPad reconnects.')
             background(warm_reader)
             log('RESEARCH', f'Up to {live.args.workers} {live.args.model} workers ready. '
-                'A verified PDF starts source checks. A supported name starts parallel discovery.')
+                'Report image links start parallel source checks. A supported name starts discovery.')
         asyncio.run(serve(str(ip), options.select_only, options.open, live, options.preview))
     except KeyboardInterrupt:
         pass

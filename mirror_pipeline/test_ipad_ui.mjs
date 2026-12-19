@@ -9,18 +9,21 @@ const script=readFileSync(new URL('../ipad.js',import.meta.url),'utf8');
 const bridge=readFileSync(new URL('../ipad-display.js',import.meta.url),'utf8');
 
 function mirrorBridge(){
-  let receive, notice, timer, now=0;
+  let receive, timer, now=0;
+  const elements=[];
   const sent=[], frameElement={style:{}};
   const window={frameElement,focus(){}};
   runInContext(bridge,createContext({
     window, parent:{mosaicDisplay(fn){receive=fn;return message=>sent.push(message)}},
-    document:{body:{append(el){notice=el}},createElement:tag=>({tag,style:{},setAttribute(){}})},
+    document:{body:{append(el){elements.push(el)}},createElement:tag=>({
+      tag,style:{},setAttribute(){},append(...items){this.children=items}
+    })},
     queueMicrotask:fn=>fn(),
     setTimeout(fn,ms){timer={fn,at:now+ms};return timer},
     clearTimeout(id){if(timer===id)timer=null}
   }));
   new window.EventSource();
-  return {notice,sent,frameElement,
+  return {notice:elements[0],source:elements[1],sent,frameElement,
     send(data){receive(JSON.stringify({mode:'live',...data}))},
     advance(ms){now+=ms;if(timer && now>=timer.at)timer.fn()}
   };
@@ -63,12 +66,44 @@ test('red title survives an empty room and clears on new arrivals and results',(
   send({phase:'steady'});
   assert.ok(notice.hidden);
   send({visit:'b',phase:'complete'});
-  assert.equal(notice.hidden,false);
+  assert.ok(notice.hidden);
   send({visit:'b',name:'Mara Vale',facts:[]});
   assert.ok(notice.hidden);
   send({visit:'c',phase:'no_match'});
   send({visit:'d',phase:'selected'});
   assert.ok(notice.hidden);
+});
+
+test('a report result stays separate from a name or a failed search',()=>{
+  const {notice,send,source,sent,advance}=mirrorBridge();
+  const [heading,credit]=source.children;
+  const matched={visit:'a',phase:'source_found',sourceTitle:'Studio Club'};
+  send({visit:'a',phase:'source_pending'});
+  assert.equal(heading.textContent,'Result found.');
+  for(const phase of ['source_unavailable','source_unconfirmed']){
+    send({visit:'a',phase});
+    assert.ok(notice.hidden && !source.hidden);
+    assert.equal(heading.textContent,'Result found.');
+    assert.ok(credit.textContent);
+  }
+  for(const next of [{visit:'a',phase:'hidden'},{visit:'a',phase:'handoff'},
+      {phase:'wait_clear'},{visit:'b',phase:'browser'},{visit:'a',name:'Mara Vale',facts:[]},{}]){
+    send(matched);
+    assert.equal(heading.textContent,'Image found.');
+    assert.equal(credit.textContent,'Source · Studio Club');
+    assert.ok(notice.hidden && !source.hidden);
+    send(next);
+    assert.ok(source.hidden && notice.hidden);
+    assert.equal(credit.textContent,'');
+  }
+  send(matched);
+  advance(2000);
+  send(matched);
+  advance(2000);
+  assert.equal(source.hidden,false);
+  advance(1000);
+  assert.ok(source.hidden);
+  assert.deepEqual(sent,[]);
 });
 
 function shell(search='?preview=1',hash='',options={}){

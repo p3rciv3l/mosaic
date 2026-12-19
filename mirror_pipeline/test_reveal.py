@@ -39,6 +39,7 @@ class RevealTests(unittest.TestCase):
         self.tracker.rectangles.return_value = [dict(x=.2, y=.1, w=.6, h=.6, frontal=True)]
         self.stub('mirror_reveal.FACE_MODEL', new=Path(__file__))
         self.job = self.stub('reveal_codex.execute', side_effect=AssertionError('Unexpected Codex call'))
+        self.stub('reveal_codex.find_sources', return_value=[])
         self.web = self.stub('reveal_sources.get_html', side_effect=AssertionError('Unexpected fetch'))
 
     def stub(self, target, **kwargs):

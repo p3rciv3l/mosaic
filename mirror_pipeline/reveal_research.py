@@ -11,7 +11,12 @@ import time
 import unicodedata
 
 import reveal_codex as codex
-from reveal_sources import Lead, domain, fetch_page, public_url, space
+from reveal_sources import Lead, MEDIA, domain, fetch_page, public_url, source_failure, space
+
+SOURCE_SECTIONS = ('Photo galleries and captions', 'Newsroom articles', 'Event recaps',
+                   'Individual profiles', 'Project showcases', 'Organization features',
+                   'Exhibition programs', 'Magazine and archive articles')
+SOURCE_BACKOFF = (.35, 1.0)
 
 TOPICS = ('Projects and prototypes on the linked portfolio',
           'Open-source contributions and published software releases',
@@ -144,6 +149,9 @@ class Visit:
         self.history = history
         self.previous, self.delivered = set(), set()
         self.pdf_hash = None
+        self.has_image_result = False
+        self.source_title = None
+        self.source_retries, self.source_issue = 0, ''
         self.name, self.names, self.facts = '', {}, []
         self.timings, self.tasks = {}, {}
         self.painted_ms = None
@@ -183,6 +191,8 @@ class Visit:
                 self.previous.clear()
                 self.delivered.clear()
             self.name = ''
+            self.has_image_result = False
+            self.source_title = None
             self.consent = {}  # Drop the reference even for a read-only participant grant.
             for collection in (self.pages, self.anchors, self.facts, self.names, self.approvals,
                                self.photos, self.hashes, self.selected, self.tasks):
@@ -202,6 +212,14 @@ class Visit:
             if self.hidden:
                 return {'visit': self.id, 'phase': 'hidden'}
             if not self.name:
+                if (self.has_image_result and self.consent.get('publicReveal') is True
+                        and self.phase in ('research', 'complete')):
+                    if self.source_title is not None:
+                        return dict(visit=self.id, phase='source_found', sourceTitle=self.source_title)
+                    phase = 'source_pending'
+                    if self.phase == 'complete':
+                        phase = 'source_unconfirmed' if 'firstSource' in self.timings else 'source_unavailable'
+                    return dict(visit=self.id, phase=phase)
                 return {'visit': self.id, 'phase': self.phase}
             visible = self.visible_facts()
             view = {'visit': self.id, 'name': self.name, 'facts': [f['text'] for f in visible]}
@@ -397,12 +415,17 @@ class Research:
         self.jobs = 0
         self.number = 0
         self.name_publishers = set()
+        self.scout_tokens = [threading.Event() for _ in range(workers)]
+        self.source_urls = set()
 
     def close(self):
         with self.run.lock:
             if self.closed.is_set():
                 return
             self.closed.set()
+            for token in self.scout_tokens:
+                token.set()
+            self.source_urls.clear()
             self.discovery_cancel.set()
             self.cancel_idle()
             self.pending.clear()
@@ -455,7 +478,7 @@ class Research:
             self.submit('discovery', topic, self.discover, run.name, topic, list(self.recent),
                         follow_up=True)
 
-    def submit(self, kind, label, function, *args, follow_up=False):
+    def submit(self, kind, label, function, *args, follow_up=False, token=None):
         run = self.run
         with run.lock:
             if run.cancel.is_set() or self.closed.is_set():
@@ -475,7 +498,7 @@ class Research:
                 # Pick work when the slot opens. Discovery can start immediately
                 # ahead of queued extractions without exceeding the shared cap.
                 enqueue = self.pending.append if kind == 'full' or follow_up else self.pending.appendleft
-                enqueue((task, function, args))
+                enqueue((task, function, args, token))
                 self.luna.submit(self.next_agent)
 
     def next_agent(self):
@@ -485,21 +508,23 @@ class Research:
             job = self.pending.popleft()
         self.worker(*job)
 
-    def worker(self, task, function, args):
+    def worker(self, task, function, args, token=None):
         run = self.run
         with run.lock:
             if run.cancel.is_set() or self.closed.is_set():
                 return
             kind = run.tasks[task]['kind']
             revision = run.tasks[task].get('revision')
-            cancel = self.discovery_cancel if revision is not None else self.closed
+            cancel = token or (self.discovery_cancel if revision is not None else self.closed)
             current = revision is None or revision == run.revision
-            agent = current and kind in ('name', 'full', 'discovery')
+            agent = current and kind in ('scout', 'name', 'full', 'discovery') and not cancel.is_set()
             started = round(time.monotonic() - run.started, 4)
             run.tasks[task].update(status='running', started=started)
             if agent:
                 self.active_agents += 1
                 self.peak_agents = max(self.peak_agents, self.active_agents)
+                if kind == 'scout':
+                    run.timings.setdefault('firstScout', started)
             if agent and kind == 'discovery':
                 run.timings.setdefault('firstDiscovery', started)
                 self.active_discovery += 1
@@ -560,18 +585,85 @@ class Research:
                 self.run.timings['researchComplete'] = round(time.monotonic() - self.run.started, 4)
                 self.run.status('complete')
                 return
-            for publisher, lead in first + rest:
+            ordered = first + rest
+            pairs = [lead for _, lead in ordered if lead.images]
+            if (pairs and self.continuous and not self.run.demo
+                    and self.run.consent.get('publicReveal') is True):
+                self.run.has_image_result = True
+                self.source_urls.update(lead.url for _, lead in ordered)
+                # Start on the PDF itself. No local HTTP response or name is required.
+                for i, token in enumerate(self.scout_tokens):
+                    self.submit('scout', SOURCE_SECTIONS[i], self.scout, pairs[i % len(pairs)],
+                                SOURCE_SECTIONS[i], token=token)
+            for publisher, lead in ordered:
                 self.submit('source', 'Read ' + publisher, self.source, lead)
+            self.run.notify()
 
-    def source(self, task, lead, *, cancel):
+    def scout(self, task, lead, section, *, cancel):
+        urls = codex.find_sources(lead.url, section, cancel, self.model)
+        publisher = domain(lead.url)
+        with self.run.lock:
+            if cancel.is_set() or self.run.name or self.closed.is_set():
+                return
+            for raw in urls[:2]:
+                url = public_url(raw)
+                if (not url or url in self.source_urls or domain(url) != publisher
+                        or '?' in url or MEDIA.search(url)):
+                    continue
+                self.source_urls.add(url)
+                self.submit('source', 'Check image · ' + publisher, self.source,
+                            Lead(url, lead.images), publisher)
+
+    def read_lead(self, lead, cancel):
+        # Retry only the original, bounded public GET. No browser or model retries.
         run = self.run
-        page = fetch_page(lead, cancel if self.continuous else run.cancel)
-        if not page.text:
+        for attempt in range(len(SOURCE_BACKOFF) + 1):
+            if cancel.is_set() or run.cancel.is_set():
+                return None
+            try:
+                return fetch_page(lead, cancel if self.continuous else run.cancel)
+            except Exception as exc:
+                reason = source_failure(exc)
+                retry = bool(reason) and attempt < len(SOURCE_BACKOFF)
+                with run.lock:
+                    if cancel.is_set() or run.cancel.is_set():
+                        return None
+                    run.source_issue = reason or 'unavailable or rejected page'
+                    if retry:
+                        run.source_retries += 1
+                    run.notify()
+                if not retry:
+                    raise
+                if cancel.wait(SOURCE_BACKOFF[attempt]):
+                    return None
+
+    def source(self, task, lead, alternate_publisher=None, *, cancel):
+        run = self.run
+        if alternate_publisher:
+            if run.name:
+                return
+            page = fetch_page(lead, cancel)
+            if domain(page.url) != alternate_publisher or not page.matched_image:
+                return
+        else:
+            page = self.read_lead(lead, cancel)
+        if page is None:
+            return
+        if not page.text and not page.matched_image:
             raise ValueError('Empty source')
         with run.lock:
             if run.cancel.is_set() or cancel.is_set():
                 return
             run.timings.setdefault('firstSource', round(time.monotonic() - run.started, 4))
+            if run.has_image_result and page.matched_image and not run.source_title:
+                title = page.headings[0] if page.headings else ''
+                run.source_title = title if allowed(title, 100) else ''
+                run.notify()
+            if not page.text or (alternate_publisher and (run.name or not page.portraits)):
+                return
+            # Free two slots for the direct readers even if every web job is busy.
+            for token in self.scout_tokens[-2:]:
+                token.set()
         # A report image embedded with its exact full-name credit on a matching
         # profile can be shown before the first model request finishes.
         for alt in page.portraits:
@@ -592,10 +684,10 @@ class Research:
             if (not run.name and len(self.name_publishers) < 3
                     and publisher not in self.name_publishers):
                 self.name_publishers.add(publisher)
-                self.submit('name', 'Name · ' + publisher, self.analyze, page, True)
-            self.submit('full', 'Work · ' + publisher, self.analyze, page, False)
+                self.submit('name', 'Name · ' + publisher, self.analyze, page, True, bool(alternate_publisher))
+            self.submit('full', 'Work · ' + publisher, self.analyze, page, False, bool(alternate_publisher))
 
-    def analyze(self, task, page, quick, *, cancel):
+    def analyze(self, task, page, quick, require_credit=False, *, cancel):
         run = self.run
         stage = 'firstName' if quick else 'firstWork'
         with run.lock:
@@ -614,6 +706,8 @@ class Research:
                                             or 'No exact name passage verified.')
                 return
             name = space(identity['name'])
+            if require_credit and not any(f' {key(name)} ' in f' {key(p)} ' for p in page.portraits):
+                return
             run.identify(name, proof, page)
             for candidate in answer.get('findings', [])[:codex.MAX_LINES]:
                 evidence = check_evidence(candidate, page, task)
@@ -625,6 +719,8 @@ class Research:
         with run.lock:
             if run.cancel.is_set() or self.closed.is_set() or not pages:
                 return
+            for token in self.scout_tokens:
+                token.set()
             # Report reads can still change the ranking. Only the old identity's
             # web searches and verification jobs lose their cancellation token.
             self.discovery_cancel.set()

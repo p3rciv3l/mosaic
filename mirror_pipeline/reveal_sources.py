@@ -22,6 +22,24 @@ MAX_REPORT = 32 * 1024 * 1024
 MAX_PAGE = 2 * 1024 * 1024
 
 
+class TemporarySourceError(Exception):
+    """An upstream gateway or public web server is temporarily unavailable."""
+
+
+def source_failure(exc):
+    """Only these categories are safe to report to the operator."""
+    if isinstance(exc, TemporarySourceError):
+        return 'temporary HTTP error'
+    if isinstance(exc, (ConnectionError, urllib3.exceptions.NewConnectionError,
+                        urllib3.exceptions.ProtocolError)):
+        return 'connection'
+    if isinstance(exc, (TimeoutError, urllib3.exceptions.TimeoutError)):
+        return 'timeout'
+    if isinstance(exc, socket.gaierror) and exc.errno == socket.EAI_AGAIN:
+        return 'temporary DNS error'
+    return ''
+
+
 def space(value):
     return ' '.join(str(value or '').split())
 
@@ -130,11 +148,13 @@ def get_html(url, cancel):
                 headers={'Host': p.hostname, 'User-Agent': 'MirrorResearch/1.0',
                          'Accept': 'text/html, application/xhtml+xml', 'Accept-Encoding': 'identity'},
                 redirect=False, retries=False, preload_content=False,
-                timeout=urllib3.Timeout(connect=3, read=4, total=7))
+                timeout=urllib3.Timeout(connect=3, read=8, total=11))
             try:
                 if response.status in (301, 302, 303, 307, 308):
                     url = urljoin(url, response.headers['location'])
                     continue
+                if response.status in (502, 503, 504) and 'Retry-After' not in response.headers:
+                    raise TemporarySourceError()
                 if (response.status != 200 or 'html' not in response.headers.get('Content-Type', '').lower()
                         or response.headers.get('Content-Encoding', 'identity') != 'identity'):
                     raise ValueError('Source is unavailable or is not HTML')
@@ -155,13 +175,21 @@ class Page:
     headings: tuple = ()
     links: tuple = ()
     person_names: tuple = ()
+    matched_image: bool = False
+
+
+def image_key(url):
+    # Extensionless image endpoints often encode the asset ID in the query.
+    p = urlsplit(url)
+    return p.hostname, unquote(p.path), p.query
 
 
 def parse_page(url, data, images=()):
     soup = BeautifulSoup(data, 'html.parser')
     headings = [space(tag.get_text(' ')) for tag in soup.select('title,h1')][:8]
     portraits, links, extra, people = [], [], [], []
-    paths = {(urlsplit(img).hostname, unquote(urlsplit(img).path)) for img in images}
+    paths = {image_key(img) for img in images}
+    matched_image = False
     for tag in soup.select('script[type="application/ld+json"]')[:10]:
         try:
             raw = json.loads(tag.get_text())
@@ -178,8 +206,12 @@ def parse_page(url, data, images=()):
         srcs = [tag.get(k, '') for k in ('src', 'data-src', 'data-original')]
         srcs.extend(item.strip().split(' ')[0] for item in tag.get('srcset', '').split(','))
         for src in filter(None, srcs):
-            candidate = urlsplit(urljoin(url, src))
-            if (candidate.hostname, unquote(candidate.path)) in paths and candidate.path != '/':
+            try:
+                candidate = public_url(urljoin(url, src))
+            except ValueError:
+                continue
+            if candidate and image_key(candidate) in paths and urlsplit(candidate).path != '/':
+                matched_image = True
                 alt = space(tag.get('alt'))
                 figure = tag.find_parent('figure')
                 caption = figure.find('figcaption') if figure else None
@@ -197,7 +229,7 @@ def parse_page(url, data, images=()):
             links.append(link)
     body = space(soup.get_text(' ', strip=True))
     return Page(url, space(' '.join([*portraits, *headings, *extra, body]))[:60000],
-                tuple(portraits), tuple(headings), tuple(links), tuple(people))
+                tuple(portraits), tuple(headings), tuple(links), tuple(people), matched_image)
 
 
 def fetch_page(lead, cancel):

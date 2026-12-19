@@ -27,6 +27,10 @@ STAGES = {
     'report_pending': 'Waiting for PimEyes to generate the PDF.',
     'reading': 'Reading public source links from the verified PDF.',
     'research': 'Checking public sources and supporting evidence.',
+    'source_pending': 'Report result found. Checking the source and related pages.',
+    'source_found': 'Verified the report image on a public page. Sending the source to the iPad.',
+    'source_unavailable': 'Report result found. Could not read the source page.',
+    'source_unconfirmed': 'Report result found. Could not verify the image on the page.',
     'sending': 'Sending the result. Waiting for the iPad to confirm display.',
     'revealed': 'iPad confirmed the name is on screen.',
     'retrying': 'Waiting before a fresh photo.',
@@ -51,6 +55,7 @@ MILESTONES = {
     'reportRequested': 'PDF requested',
     'pdfVerified': 'PDF verified',
     'report': 'Report parsed',
+    'firstScout': 'Luna source search started',
     'firstSource': 'First source read',
     'firstDiscovery': 'Parallel discovery started',
     'firstFactPainted': 'First finding displayed on iPad',
@@ -64,6 +69,7 @@ def log(label, text):
 class Console:
     def __init__(self):
         self.stage = self.visit = self.research = None
+        self.source_status = None
         self.last_video = self.last_hint = None
         self.last_count = self.countdown = 0
         self.remaining = self.restored = 0
@@ -85,6 +91,7 @@ class Console:
         if visit and key != self.visit and stage not in GUIDANCE:
             self.visit = key
             self.research = self.stage = None
+            self.source_status = None
             self.restored = 0
             self.reported.clear()
             log('VISIT', f'{visit}  ·  attempt {attempt} of {state["limit"]}')
@@ -129,6 +136,10 @@ class Console:
                 log('CLEARED', 'Previous visit cleared. Ready for a fresh visitor.')
         if state.get('research') is not None:
             stats = state['research']
+            source = stats.get('sourceRetries', 0), stats.get('sourceIssue', '')
+            if source[1] and self.source_status != source:
+                self.source_status = source
+                log('SOURCE', f'Last issue · {source[1]}  ·  page retries {source[0]}')
             summary = (state['activeWorkers'], stats['jobs'], stats['lines'], stats['peak'],
                        stats['errors'], stats.get('workerErrors', 0))
             if summary != self.research:

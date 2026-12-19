@@ -103,4 +103,6 @@ if (( ${#flags} )); then
   fi
 fi
 print 'Scan the Mac QR code with the iPad on the same Wi-Fi. Keep this window open. Ctrl+C stops Mosaic.'
-exec uv run --locked python -Bu mirror_ipad.py "${flags[@]}" --open
+# MediaPipe writes this telemetry backoff to native stderr. Preserve camera and app errors.
+exec uv run --locked python -Bu mirror_ipad.py "${flags[@]}" --open \
+  2> >(/usr/bin/grep --line-buffered -Ev 'portable_clearcut_uploader\.cc:[0-9]+\] Failed to send to clearcut: FAILED_PRECONDITION: Not valid for uploading until: ' >&2)

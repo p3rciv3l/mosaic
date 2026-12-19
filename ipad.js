@@ -15,6 +15,8 @@ const stages={
   opening_picker:'Opening photo picker',uploaded:'Photo selected · Waiting for search',
   searching:'Searching',report_pending:'Waiting for the report',reading:'Reading the report',
   research:'Checking sources',sending:'Sending results',revealed:'Results on screen',
+  source_pending:'Result found · Checking sources',source_found:'Image verified on a public page',
+  source_unavailable:'Result found · Source unavailable',source_unconfirmed:'Result found · Image unverified',
   poor_quality:'Photo too blurry',no_match:'No match',start_timeout:'Search didn’t start',
   picker_timeout:'Picker unavailable',blocked:'Search stopped',not_shown:'No result displayed',
   hidden:'Waiting for a clear view',wait_clear:'Waiting for departure',
@@ -296,7 +298,7 @@ async function preview(s){
   await waitForIce(pc);
   s.key=await makeKey(code);
   s.payload=await encrypt(s.key,pc.localDescription.sdp);
-  s.html=(await html).replace('<script>','<script src="ipad-display.js?v=5"></script><script>');
+  s.html=(await html).replace('<script>','<script src="ipad-display.js?v=6"></script><script>');
   if(current!==s)return;
   clearTimeout(s.timer);
   label.textContent=s.requested?startLabels[s.requested]:'Connect'; next.disabled=false;
