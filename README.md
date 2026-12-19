@@ -14,9 +14,9 @@ The preview stays on the iPad until that tap. Mosaic connects and requests
 full screen. If Safari shows **Full screen**, tap it to hide the controls.
 Once the iPad display is ready, Mosaic waits 10 seconds before looking for
 a steady face. Setup frames are discarded. Tracking works with the toolbar
-visible. Each visit can send up to two fresh photos to PimEyes.
+visible. Each visit can send up to four fresh photos to PimEyes.
 
-For a Home Screen launch, open [Mosaic](https://p3rciv3l.github.io/mosaic/?v=17)
+For a Home Screen launch, open [Mosaic](https://p3rciv3l.github.io/mosaic/?v=18)
 in iPad Safari, choose **Share → Add to Home Screen**, and leave **Open as Web App**
 on if offered. Launch the Mosaic icon and enter the current code from the Mac.
 Tap **Start camera** and **Connect**. If Safari shows a pairing reply, copy it,
@@ -57,7 +57,7 @@ also works.
 | Mac launcher | What happens after full screen starts |
 | --- | --- |
 | **Start Wireless.command** | Local rehearsal with fictional results. No photo upload or saved captures. |
-| **Start Wireless Live.command** | Staffed installation. A steady face starts a search. One retry uses a fresh photo. |
+| **Start Wireless Live.command** | Staffed installation. A steady face starts a search. Up to three retries use fresh photos. |
 | **Start Wireless Live Preview.command** | The same real searches with a mirrored camera preview, attempt count and departure countdown on the iPad. Tap **Hide camera** or **Show camera** to toggle the preview. |
 
 ## Rehearse wirelessly
@@ -89,7 +89,7 @@ from `mirror_pipeline/` instead of the launcher. [Engineering notes](mirror_pipe
 ## Run live wireless visits
 
 **Obtain verbal consent before anyone enters camera view.** Explain that the
-system can send up to two photos per visit to PimEyes, research public sources and
+system can send up to four photos per visit to PimEyes, research public sources and
 display the name and findings, including on return during this session.
 Explain that the operator can review each upload on the Mac for two minutes.
 Matches can be wrong. Reports and external service records can persist.
@@ -116,20 +116,17 @@ The software cannot check consent or distinguish namesakes.
    after both the tracked body and face have been missing for 10 continuous
    seconds. Tracking uses geometry and can confuse people who trade places or
    overlap. A blocked request is never replayed within the same visit.
-5. When PimEyes reports no match or rejects a blurry photo, Mosaic waits
-   five seconds before looking for a fresh steady photo of the same visitor. It also
-   retries if the picker never opens or the search button never becomes ready.
-   It stops after two total attempts, on departure, or when a submission is
-   uncertain. Verification, new terms, sign-in and report errors stop the run.
-   Both live modes show “You are hard to find.” in red for 20 seconds
-   only after a final no-match or photo-quality rejection. A fresh arrival
-   after the previous face and torso have been gone for 0.6 seconds interrupts
-   this message and starts a new visit. Browser and connection errors do not
-   trigger it. The iPad shows “Result found.” while the Mac checks the image
-   link. When the page contains that image, the iPad shows “Image found.” and
-   the public page title if available. A supported name replaces the source.
-   The Mac shows each attempt. In preview mode the iPad also shows the reason,
-   a 10-second walk-away countdown, and the start of the next visit.
+5. Mosaic tries up to four times per person. After a no-match, rejected photo,
+   picker or start timeout, or a finished report with no verified name, it
+   takes the next clear photo of the same person without a countdown.
+   A source URL or image alone does not end the search. A supported name stops
+   retries and public findings can continue to appear. Departure cancels
+   pending retries. An uncertain submission, sign-in prompt, terms change or
+   verification challenge stops automatic submission.
+   After four unsuccessful tries the iPad shows “You are hard to find.” in red
+   until the next person arrives. After a failure, a new arrival can start once
+   the previous face and torso have both been gone for 0.6 seconds.
+   Preview mode shows the current try, the reason for a retry and departure.
 6. Leaving full screen keeps the mirror active. Keep Safari in the foreground.
    A stalled feed or missed check-ins pause new captures. Mosaic allows up to
    30 seconds for either to recover while the channel stays open. Closing the

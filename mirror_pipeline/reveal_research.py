@@ -16,7 +16,7 @@ from reveal_sources import Lead, MEDIA, domain, fetch_page, public_url, source_f
 SOURCE_SECTIONS = ('Photo galleries and captions', 'Newsroom articles', 'Event recaps',
                    'Individual profiles', 'Project showcases', 'Organization features',
                    'Exhibition programs', 'Magazine and archive articles')
-SOURCE_BACKOFF = (.35, 1.0)
+SOURCE_RETRIES = 2
 
 TOPICS = ('Projects and prototypes on the linked portfolio',
           'Open-source contributions and published software releases',
@@ -149,8 +149,6 @@ class Visit:
         self.history = history
         self.previous, self.delivered = set(), set()
         self.pdf_hash = None
-        self.has_image_result = False
-        self.source_title = None
         self.source_retries, self.source_issue = 0, ''
         self.name, self.names, self.facts = '', {}, []
         self.timings, self.tasks = {}, {}
@@ -191,8 +189,6 @@ class Visit:
                 self.previous.clear()
                 self.delivered.clear()
             self.name = ''
-            self.has_image_result = False
-            self.source_title = None
             self.consent = {}  # Drop the reference even for a read-only participant grant.
             for collection in (self.pages, self.anchors, self.facts, self.names, self.approvals,
                                self.photos, self.hashes, self.selected, self.tasks):
@@ -212,14 +208,6 @@ class Visit:
             if self.hidden:
                 return {'visit': self.id, 'phase': 'hidden'}
             if not self.name:
-                if (self.has_image_result and self.consent.get('publicReveal') is True
-                        and self.phase in ('research', 'complete')):
-                    if self.source_title is not None:
-                        return dict(visit=self.id, phase='source_found', sourceTitle=self.source_title)
-                    phase = 'source_pending'
-                    if self.phase == 'complete':
-                        phase = 'source_unconfirmed' if 'firstSource' in self.timings else 'source_unavailable'
-                    return dict(visit=self.id, phase=phase)
                 return {'visit': self.id, 'phase': self.phase}
             visible = self.visible_facts()
             view = {'visit': self.id, 'name': self.name, 'facts': [f['text'] for f in visible]}
@@ -393,8 +381,9 @@ class Research:
         'Documented updates or later versions of a public project',
     )
 
-    def __init__(self, run, workers, model, *, continuous=False):
+    def __init__(self, run, workers, model, *, continuous=False, on_unresolved=None):
         self.run, self.model = run, model
+        self.on_unresolved = on_unresolved
         self.continuous = continuous
         self.closed = threading.Event()
         self.discovery_cancel = threading.Event()
@@ -564,9 +553,17 @@ class Research:
                     if self.continuous and run.name:
                         self.schedule_idle()
                     else:
-                        run.phase = 'complete'
-                        run.timings['researchComplete'] = finished
+                        self.complete(finished)
                 run.notify()
+
+    def complete(self, finished):
+        # Under the visit lock. Only the last job can request another capture.
+        run = self.run
+        run.timings['researchComplete'] = finished
+        if self.on_unresolved and not run.name:
+            self.on_unresolved(run, 'unresolved')
+        else:
+            run.status('complete')
 
     def begin(self, leads):
         # Let likely local credits and independent publishers start first.
@@ -582,14 +579,12 @@ class Research:
                 return
             self.run.research = self
             if not first:
-                self.run.timings['researchComplete'] = round(time.monotonic() - self.run.started, 4)
-                self.run.status('complete')
+                self.complete(round(time.monotonic() - self.run.started, 4))
                 return
             ordered = first + rest
             pairs = [lead for _, lead in ordered if lead.images]
             if (pairs and self.continuous and not self.run.demo
                     and self.run.consent.get('publicReveal') is True):
-                self.run.has_image_result = True
                 self.source_urls.update(lead.url for _, lead in ordered)
                 # Start on the PDF itself. No local HTTP response or name is required.
                 for i, token in enumerate(self.scout_tokens):
@@ -617,14 +612,14 @@ class Research:
     def read_lead(self, lead, cancel):
         # Retry only the original, bounded public GET. No browser or model retries.
         run = self.run
-        for attempt in range(len(SOURCE_BACKOFF) + 1):
+        for attempt in range(SOURCE_RETRIES + 1):
             if cancel.is_set() or run.cancel.is_set():
                 return None
             try:
                 return fetch_page(lead, cancel if self.continuous else run.cancel)
             except Exception as exc:
                 reason = source_failure(exc)
-                retry = bool(reason) and attempt < len(SOURCE_BACKOFF)
+                retry = bool(reason) and attempt < SOURCE_RETRIES
                 with run.lock:
                     if cancel.is_set() or run.cancel.is_set():
                         return None
@@ -634,8 +629,6 @@ class Research:
                     run.notify()
                 if not retry:
                     raise
-                if cancel.wait(SOURCE_BACKOFF[attempt]):
-                    return None
 
     def source(self, task, lead, alternate_publisher=None, *, cancel):
         run = self.run
@@ -655,10 +648,6 @@ class Research:
             if run.cancel.is_set() or cancel.is_set():
                 return
             run.timings.setdefault('firstSource', round(time.monotonic() - run.started, 4))
-            if run.has_image_result and page.matched_image and not run.source_title:
-                title = page.headings[0] if page.headings else ''
-                run.source_title = title if allowed(title, 100) else ''
-                run.notify()
             if not page.text or (alternate_publisher and (run.name or not page.portraits)):
                 return
             # Free two slots for the direct readers even if every web job is busy.

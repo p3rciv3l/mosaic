@@ -65,13 +65,13 @@ class ForegroundTests(unittest.TestCase):
             follow(args, stop, lambda *event: log.append(event))
         return log
 
-    def test_link_pause_blocks_selection_and_rejected_stills_wait_five_seconds(self):
+    def test_link_pause_blocks_selection_and_rejected_stills_retry_next_steady_frame(self):
         import time
         requests = []
         self.stream([[MAIN]]*420, pause_until=60, snapshot=lambda: requests.append(time.monotonic()))
-        self.assertEqual(len(requests), 3)
+        self.assertGreater(len(requests), 3)
         self.assertGreaterEqual(requests[0], 2.24)
-        self.assertTrue(all(b-a >= 5 for a,b in zip(requests, requests[1:])))
+        self.assertTrue(all(.24 <= b-a < .6 for a,b in zip(requests, requests[1:])))
 
     def test_crop_excludes_background_and_does_not_reselect_during_a_visit(self):
         events = self.stream([[MAIN, SIDE]]*15 + [[MAIN, OTHER]]*32 + [[MAIN]]*20)
@@ -115,8 +115,9 @@ class ForegroundTests(unittest.TestCase):
         self.assertEqual([e[0] for e in events if e[0] in ('selected','cleared')],
                          ['selected', 'cleared', 'selected'])
 
-    def test_arrival_on_clear_deadline_starts_fresh_even_with_retry_pending(self):
-        for gap, expected in [(299, ['selected', 'retake']), (300, ['selected', 'cleared', 'selected'])]:
+    def test_a_new_arrival_cannot_inherit_a_pending_retry_after_an_empty_frame(self):
+        for gap, expected in [(8, ['selected', 'retake']), (24, ['selected', 'cleared', 'selected']),
+                              (300, ['selected', 'cleared', 'selected'])]:
             with self.subTest(gap=gap):
                 events = self.stream([[MAIN]]*16 + [[]]*gap + [[MAIN]]*20, retry_at=20)
                 self.assertEqual([e[0] for e in events if e[0] in ('selected', 'cleared', 'retake')],

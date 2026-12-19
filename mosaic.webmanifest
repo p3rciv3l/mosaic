@@ -2,7 +2,7 @@
   "id": "./",
   "name": "Mosaic",
   "short_name": "Mosaic",
-  "start_url": "./?v=17",
+  "start_url": "./?v=18",
   "scope": "./",
   "display": "standalone",
   "background_color": "#000000",

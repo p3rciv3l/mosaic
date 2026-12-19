@@ -9,8 +9,6 @@ import time
 from mirror_capture import PersonDetector, jpeg
 from mirror_presence import Person, PresenceGate
 
-RETRY_DELAY = 5
-
 
 @dataclass(frozen=True)
 class Face(Person):
@@ -130,13 +128,12 @@ def _track(args, stop, update, tracker, bodies):
     samples = deque(maxlen=config.shots)
     reader = args.source
     monitor = getattr(args,'monitor',None)
-    active = body = missing = last = None
+    active = body = missing = vacant = last = None
     timeout = args.clear_after or config.leave
     next_detect = 0
     next_body = 0
     retry = getattr(args, 'retry', None)
     snapshot = getattr(args, 'snapshot', None)
-    next_still = 0
     while not stop.is_set():
         offset,frame = reader.read()
         now = reader.origin+offset
@@ -152,15 +149,18 @@ def _track(args, stop, update, tracker, bodies):
             # WebRTC can deliver a static, empty scene at 1 fps. Allow a
             # little jitter but never count a paused link or a long gap.
             if now-last > 1.5 or getattr(reader, 'paused', False):
-                missing = None
+                missing = vacant = None
             # An arrival can interrupt the failure notice only after the prior
             # face and torso have both gone. A head turn still keeps the visit.
-            fresh_arrival = (getattr(reader, 'failed_visit', False) and missing is not None
-                             and now-missing >= .6 and primary(faces, frame.shape)[0] is not None)
+            # A competing foreground face throughout a retry is not an empty room.
+            gap = missing if getattr(reader, 'failed_visit', False) else (
+                vacant if retry is not None and retry.is_set() else None)
+            fresh_arrival = (gap is not None and now-gap >= .6
+                             and primary(faces, frame.shape)[0] is not None)
             if fresh_arrival or (missing is not None and now-missing + 1e-9 >= timeout):
                 gate.reset()
                 samples.clear()
-                active = body = missing = last = None
+                active = body = missing = vacant = last = None
                 update('cleared' if args.clear_after else 'departed')
                 if retry is not None:
                     retry.clear()
@@ -185,9 +185,13 @@ def _track(args, stop, update, tracker, bodies):
             if face and (not body_seen or associated_body(face,[body]) is not None):
                 active = face
             if body_seen or face:
-                missing = None
+                missing = vacant = None
                 update('present')
             else:
+                if primary(faces, frame.shape)[0] is not None:
+                    vacant = None
+                elif vacant is None:
+                    vacant = now
                 if missing is None:
                     missing = now
                 if now-missing < .55:
@@ -204,9 +208,6 @@ def _track(args, stop, update, tracker, bodies):
             samples.clear()
             gate.reset()
             update('position')
-            continue
-        if now < next_still:
-            update('low_resolution')
             continue
         target,phase = primary(faces,frame.shape,live=getattr(args,'live',False) and not snapshot)
         # During a retry, the leading face must be this frame's match for the
@@ -244,11 +245,9 @@ def _track(args, stop, update, tracker, bodies):
             continue
         if snapshot:
             update('capturing')
-            requested = time.monotonic()
             native = camera_crop(tracker, snapshot(), target)
             if native is None or time.monotonic()-now > 1.4:
                 del native
-                next_still = requested + RETRY_DELAY
                 samples.clear()
                 gate.reset()
                 update('low_resolution')

@@ -9,101 +9,55 @@ const script=readFileSync(new URL('../ipad.js',import.meta.url),'utf8');
 const bridge=readFileSync(new URL('../ipad-display.js',import.meta.url),'utf8');
 
 function mirrorBridge(){
-  let receive, timer, now=0;
-  const elements=[];
+  let receive,notice;
   const sent=[], frameElement={style:{}};
   const window={frameElement,focus(){}};
   runInContext(bridge,createContext({
     window, parent:{mosaicDisplay(fn){receive=fn;return message=>sent.push(message)}},
-    document:{body:{append(el){elements.push(el)}},createElement:tag=>({
-      tag,style:{},setAttribute(){},append(...items){this.children=items}
-    })},
+    document:{body:{append(el){notice=el}},createElement:tag=>({tag,style:{},setAttribute(){}})},
     queueMicrotask:fn=>fn(),
-    setTimeout(fn,ms){timer={fn,at:now+ms};return timer},
-    clearTimeout(id){if(timer===id)timer=null}
+    setTimeout(){throw Error('The failure notice must not expire on a timer.')}
   }));
   new window.EventSource();
-  return {notice:elements[0],source:elements[1],sent,frameElement,
-    send(data){receive(JSON.stringify({mode:'live',...data}))},
-    advance(ms){now+=ms;if(timer && now>=timer.at)timer.fn()}
+  return {notice,sent,frameElement,
+    send(data){receive(JSON.stringify({mode:'live',...data}))}
   };
 }
 
-test('red title lasts twenty seconds across heartbeats and the five-second cleanup',()=>{
-  const {notice,send,advance,sent,frameElement}=mirrorBridge();
+test('only four failed tries show the red title and it lasts until another arrival',()=>{
+  const {notice,send,sent,frameElement}=mirrorBridge();
   assert.equal(notice.tag,'h1');
   assert.equal(notice.style.color,'#ff191b');
   assert.equal(notice.textContent,'You are hard to find.');
-  for(const phase of ['retrying','browser','blocked','picker_timeout','start_timeout']){
+  for(const phase of ['retrying','browser','blocked','picker_timeout','start_timeout',
+      'research','complete','source_found','poor_quality','no_match']){
     send({visit:'a',phase});
     assert.ok(notice.hidden);
   }
-  send({visit:'a',phase:'no_match'});
-  assert.equal(notice.hidden,false);
+  for(let i=0;i<120;i++){
+    send({visit:'a',phase:'exhausted'});
+    assert.equal(notice.hidden,false);
+  }
   assert.equal(frameElement.style.mixBlendMode,'normal');
-  advance(4000);
-  send({visit:'a',phase:'no_match'});
-  advance(1000);
   send({phase:'wait_clear'});
-  advance(14999);
-  assert.equal(notice.hidden,false);
-  advance(1);
-  assert.equal(frameElement.style.mixBlendMode,'');
-  assert.ok(notice.hidden);
-  send({visit:'a',phase:'no_match'});
-  assert.ok(notice.hidden);
-  assert.deepEqual(sent,[]);
-});
-
-test('red title survives an empty room and clears on new arrivals and results',()=>{
-  const {notice,send}=mirrorBridge();
-  send({mode:'camera-demo',visit:'a',phase:'no_match'});
-  assert.ok(notice.hidden);
-  send({visit:'a',phase:'poor_quality'});
-  assert.equal(notice.hidden,false);
-  send({phase:'position'});
+  for(let i=0;i<120;i++)send({phase:'position'});
   assert.equal(notice.hidden,false);
   send({phase:'steady'});
   assert.ok(notice.hidden);
-  send({visit:'b',phase:'complete'});
-  assert.ok(notice.hidden);
-  send({visit:'b',name:'Mara Vale',facts:[]});
-  assert.ok(notice.hidden);
-  send({visit:'c',phase:'no_match'});
-  send({visit:'d',phase:'selected'});
-  assert.ok(notice.hidden);
+  assert.equal(frameElement.style.mixBlendMode,'');
+  assert.deepEqual(sent,[]);
 });
 
-test('a report result stays separate from a name or a failed search',()=>{
-  const {notice,send,source,sent,advance}=mirrorBridge();
-  const [heading,credit]=source.children;
-  const matched={visit:'a',phase:'source_found',sourceTitle:'Studio Club'};
-  send({visit:'a',phase:'source_pending'});
-  assert.equal(heading.textContent,'Result found.');
-  for(const phase of ['source_unavailable','source_unconfirmed']){
-    send({visit:'a',phase});
-    assert.ok(notice.hidden && !source.hidden);
-    assert.equal(heading.textContent,'Result found.');
-    assert.ok(credit.textContent);
-  }
+test('a name, new search, disconnect or hidden feed clears the final notice',()=>{
+  const {notice,send}=mirrorBridge();
   for(const next of [{visit:'a',phase:'hidden'},{visit:'a',phase:'handoff'},
-      {phase:'wait_clear'},{visit:'b',phase:'browser'},{visit:'a',name:'Mara Vale',facts:[]},{}]){
-    send(matched);
-    assert.equal(heading.textContent,'Image found.');
-    assert.equal(credit.textContent,'Source · Studio Club');
-    assert.ok(notice.hidden && !source.hidden);
+      {visit:'b',phase:'browser'},{visit:'a',name:'Mara Vale',facts:[]},{},
+      {visit:'b',mode:'camera-demo',phase:'exhausted'}]){
+    send({visit:'a',phase:'exhausted'});
+    assert.equal(notice.hidden,false);
     send(next);
-    assert.ok(source.hidden && notice.hidden);
-    assert.equal(credit.textContent,'');
+    assert.ok(notice.hidden);
   }
-  send(matched);
-  advance(2000);
-  send(matched);
-  advance(2000);
-  assert.equal(source.hidden,false);
-  advance(1000);
-  assert.ok(source.hidden);
-  assert.deepEqual(sent,[]);
 });
 
 function shell(search='?preview=1',hash='',options={}){
@@ -243,7 +197,7 @@ for(const [mode,title,ready] of [['live','Start live','live-verbal-v2'],['camera
   test('one QR tap connects and starts '+mode+' only when the display loads',async()=>{
     const {run,node,sent,opened,document,events}=await scan(mode);
     assert.equal(node('#next span').textContent,title);
-    if(mode==='live')assert.match(node('#info').textContent,/consent.*PimEyes/);
+    if(mode==='live')assert.match(node('#info').textContent,/consent.*four photos.*PimEyes/);
     node('form').onsubmit({preventDefault(){}});
     node('form').onsubmit({preventDefault(){}});
     assert.equal(opened.length,1);
@@ -346,34 +300,34 @@ test('pairing waits for Safari to return and fullscreen can be resumed without a
   assert.equal(opened.length,1);
 });
 
-test('test overlay follows one retry, departure, return, clear and next arrival',()=>{
+test('test overlay counts four tries without a retry countdown',()=>{
   const {run,node}=shell();
   run('current={active:true, live:true, preview:true}');
   run('showProgress(current,{status:"starting",remaining:10})');
   assert.match(node('#stage').textContent,/Tracking starts in 10 s/);
-  run('showProgress(current,{status:"retrying",remaining:5,retryReason:"no_match",visits:1,attempt:1,limit:2})');
-  assert.match(node('#stage').textContent,/No match · Retry in 5 s/);
   function show(status,attempt=1,empty=0,visits=1){
-    const data={status,attempt,limit:2,visits,empty,clearAfter:10,retryReason:'no_match'};
+    const data={status,attempt,limit:4,visits,empty,clearAfter:10,retryReason:'no_match'};
     run('showProgress(current,'+JSON.stringify(data)+')');
     return node('#visit').textContent+' / '+node('#stage').textContent;
   }
-  assert.match(show('retrying',1),/Retry 1 of 1 \/ No match/);
-  assert.match(show('no_match',2),/Leave the frame for 10 s/);
-  run('showProgress(current,{status:"no_match",attempt:2,limit:2,visits:1,tracking:"body",clearAfter:10})');
+  for(let i=1;i<=3;i++){
+    assert.match(show('recapturing',i),new RegExp('Try '+(i+1)+' of 4 / No match · Hold steady'));
+  }
+  assert.match(show('exhausted',4),/Waiting for the next person/);
+  run('showProgress(current,{status:"exhausted",attempt:4,limit:4,visits:1,tracking:"body",clearAfter:10})');
   assert.match(node('#visit').textContent,/Body in view/);
   assert.match(show('revealed',2,9.9),/Clearing in 0.1 s/);
   assert.match(show('revealed',2),/Back in view/);
   show('revealed',2,9.9);
-  assert.match(show('position'),/Visit 1 cleared · Next visit 2/);
-  assert.match(show('searching',1,0,2),/Visit 2 · Attempt 1 of 2/);
+  assert.match(show('position'),/Ready for the next person/);
+  assert.match(show('searching',1,0,2),/Try 1 of 4/);
 });
 
 test('installation mode ignores preview updates even when a search fails',()=>{
   const {run,node}=shell('');
   node('#progress').hidden=true;
   run('showProgress({active:true,live:true,preview:false},{status:"starting",remaining:10})');
-  run('showProgress({active:true,live:true},{status:"no_match",attempt:2,limit:2})');
+  run('showProgress({active:true,live:true},{status:"no_match",attempt:2,limit:4})');
   assert.equal(node('#progress').hidden,true);
   assert.equal(node('#stage').textContent,undefined);
 });
@@ -407,7 +361,7 @@ for(const [search,preview] of [['?preview=1',false],['',true]]){
     const channel=run('current.channel');
     channel.onmessage({data:JSON.stringify({phase:'paired',mode:'live',preview})});
     await run('enterMirror(current)');
-    channel.onmessage({data:JSON.stringify({diagnostics:{status:'complete',attempt:1,limit:2,visits:1}})});
+    channel.onmessage({data:JSON.stringify({diagnostics:{status:'complete',attempt:1,limit:4,visits:1}})});
     assert.equal(classes.has('preview'),preview);
     assert.equal(node('#toggle').hidden,!preview);
     assert.equal(node('#progress').hidden,!preview);

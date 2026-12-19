@@ -26,6 +26,10 @@ class TemporarySourceError(Exception):
     """An upstream gateway or public web server is temporarily unavailable."""
 
 
+class NoSources(ValueError):
+    """A readable report contained no usable public source links."""
+
+
 def source_failure(exc):
     """Only these categories are safe to report to the operator."""
     if isinstance(exc, TemporarySourceError):
@@ -104,6 +108,15 @@ def read_report(data):
             except Exception:
                 pass  # Unreadable font maps can still have usable annotations.
         pairs = len(re.findall(r'Image\s*URL\s*Source\s*URL', text, re.I))
+        # A single-result export can contain only a source-first list. The
+        # printed image URL may be shortened and have no file extension.
+        if len(links) == 2 and not pairs:
+            rows = re.findall(r'(Source|Image)\s*URL:\s*(https?://\S+)', text, re.I)
+            if ([label.lower() for label, _ in rows] == ['source', 'image']
+                    and public_url(rows[0][1]) == links[0]
+                    and links[1].startswith(rows[1][1].rstrip('.…'))):
+                links.reverse()
+                pairs = 1
         if not links and not refs:
             links = [u for raw in re.findall(r'https?://[^\s<>"\]]+', text)
                      if (u := public_url(raw.rstrip('.,;)')))]
@@ -119,7 +132,7 @@ def read_report(data):
                     images.append(image)
             pending.clear()
     if not pages:
-        raise ValueError('No public source page links found. Check the PDF export.')
+        raise NoSources('No public source page links found. Check the PDF export.')
     return [Lead(url, tuple(images)) for url, images in pages.items()]
 
 

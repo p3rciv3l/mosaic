@@ -192,50 +192,81 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('30', receiver.disconnect_reason)
             self.assertIn(cause, receiver.disconnect_reason.lower())
 
-    async def test_source_result_survives_cleanup_and_clears_without_name_receipt(self):
-        receiver = self.receiver()
-        app = receiver.app
-        app.args.live, app.args.mode = True, 'live'
-        app.displays[receiver.display] = object()
-        run = Visit()
-        app.activate(run, receiver.display)
-        run.consent = {'publicReveal': True}
-        run.phase, run.has_image_result, run.source_title = 'complete', True, 'Studio Club'
-        app.finished_at, app.last_display = 100, 125
-        with patch('mirror_reveal.time') as clock, patch.object(app.shutdown, 'wait', side_effect=[False, True]):
-            clock.monotonic.return_value = 125
-            app.watch()
-        self.assertIs(app.current, run)
-        self.assertEqual(receiver.display_view(run)['sourceTitle'], 'Studio Club')
-        self.assertEqual(receiver.status, 'source_found')
-        self.assertFalse(receiver.frames.failed_visit)
-        with self.assertRaises(ValueError):
-            app.painted(dict(id=run.id), receiver.display)
-        self.assertIsNone(run.painted_ms)
-        receiver.progress['reason'] = 'handoff'
-        self.assertNotIn('sourceTitle', receiver.display_view(run))
-        app.end(run)
-        self.assertIsNone(run.source_title)
-        self.assertNotIn('sourceTitle', receiver.display_view(None))
-
-    async def test_retry_waits_at_least_five_seconds_after_confirmed_failure(self):
+    async def test_retry_is_immediate_and_cleared_on_departure(self):
         receiver = self.receiver()
         app = receiver.app
         app.args.live = True
         run = Visit()
         app.activate(run, receiver.display)
-        run.started = 100
         run.timings['searchStarted'] = 1
-        with patch('mirror_reveal.time') as clock, patch('mirror_ipad.time', clock):
-            clock.monotonic.return_value = 103.004
-            app.finish_attempt(run, 'no_match')
-            receiver.display_view(run)
-            self.assertEqual(receiver.diagnostics()['remaining'], 5)
-            for now, ready in [(108.003, False), (108.004, True)]:
-                app.last_display = clock.monotonic.return_value = now
-                with patch.object(app.shutdown, 'wait', side_effect=[False, True]):
-                    app.watch()
-                self.assertEqual(receiver.retry.is_set(), ready)
+        app.finish_attempt(run, 'no_match')
+        self.assertTrue(receiver.retry.is_set())
+        self.assertEqual(receiver.display_view(run)['phase'], 'retrying')
+        self.assertEqual(receiver.diagnostics()['remaining'], 0)
+        app.end(run)
+        self.assertFalse(receiver.retry.is_set())
+        app.finish_attempt(run, 'no_match')
+        self.assertFalse(receiver.retry.is_set())
+
+    async def test_completed_report_without_a_person_retries_even_with_an_exact_image(self):
+        from benchmark_research import report, NAME, PROFILE
+        from test_source_recovery import CLUB, PAGE, EMPTY
+        receiver = self.receiver()
+        app = receiver.app
+        app.args.live, app.args.mode = True, 'live'
+        # A failed page, an exact image with no credit, an empty source list,
+        # then a real credit. Only that credit can end the search.
+        with (patch('reveal_codex.find_sources', return_value=[]),
+              patch('reveal_codex.read_source', return_value=dict(EMPTY, identity=EMPTY, findings=[])),
+              patch('reveal_codex.discover', return_value=dict(identity=dict(name=NAME), findings=[])),
+              patch('reveal_sources.get_html', side_effect=[ValueError('rejected'), (CLUB, PAGE),
+                    (PROFILE, f'<h1>{NAME}</h1><img src="/portrait.jpg" alt="{NAME}">'.encode())])):
+            for i, url in enumerate([CLUB, CLUB, 'https://example.org/empty.jpg', PROFILE], 1):
+                app.attempt = i
+                run = Visit()
+                run.consent = dict(publicReveal=True)
+                run.timings.update(searchStarted=1, reportRequested=2, pdfReady=3)
+                app.activate(run, receiver.display)
+                app.report(run, report([url]))
+                with run.changed:
+                    self.assertTrue(run.changed.wait_for(lambda: run.phase in ('retrying','blocked','complete')
+                                                         or run.name, timeout=2))
+                view = receiver.display_view(run)
+                self.assertNotIn('sourceTitle', view)
+                if i < 4:
+                    self.assertEqual(view['phase'], 'retrying')
+                    self.assertTrue(receiver.retry.is_set())
+                    self.assertFalse(receiver.frames.failed_visit)
+                else:
+                    self.assertEqual(view['name'], NAME)
+                    self.assertFalse(receiver.retry.is_set())
+                    self.assertFalse(receiver.frames.failed_visit)
+                app.end(run)
+
+    async def test_final_source_failure_waits_for_next_person(self):
+        from benchmark_research import report
+        receiver = self.receiver()
+        app = receiver.app
+        app.args.live, app.args.mode = True, 'live'
+        app.attempt = 4
+        run = Visit()
+        run.consent = dict(publicReveal=True)
+        run.timings.update(searchStarted=1, reportRequested=2, pdfReady=3)
+        app.activate(run, receiver.display)
+        with (patch('reveal_codex.find_sources', return_value=[]),
+              patch('reveal_sources.get_html', side_effect=ValueError('offline'))):
+            app.report(run, report(['https://example.org/one','https://example.org/two']))
+            with run.changed:
+                self.assertTrue(run.changed.wait_for(lambda: 'researchComplete' in run.timings, timeout=2))
+        self.assertEqual(receiver.display_view(run)['phase'], 'exhausted')
+        self.assertFalse(receiver.retry.is_set())
+        self.assertTrue(receiver.frames.failed_visit)
+        app.finished_at, app.last_display = 100, 145
+        with patch('mirror_reveal.time') as clock, patch.object(app.shutdown, 'wait', side_effect=[False, True]):
+            clock.monotonic.return_value = 145
+            app.watch()
+        self.assertIs(app.current, run)
+        app.end(run)
 
     async def test_failed_session_cleanup_still_disconnects_the_ipad(self):
         receiver = self.receiver()
@@ -327,15 +358,14 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
         receiver.display_view(Visit())
         self.assertEqual(receiver.timings, {})
 
-    async def test_two_fresh_attempts_then_wait_for_departure(self):
+    async def test_four_fresh_attempts_then_wait_for_departure(self):
         for first in ('poor_quality', 'picker_timeout', 'start_timeout', 'no_match'):
             with self.subTest(first=first):
-                await self.check_two_attempts(first)
+                await self.check_four_attempts(first)
 
-    async def check_two_attempts(self, first):
+    async def check_four_attempts(self, first):
         with (patch('mirror_reveal.FACE_MODEL', Path(__file__)),
-              patch('mirror_playwright.SessionBrowser'), tempfile.TemporaryDirectory() as folder,
-              patch('mirror_reveal.RETRY_DELAY', 0)):
+              patch('mirror_playwright.SessionBrowser'), tempfile.TemporaryDirectory() as folder):
             app = Installation(settings(['--source', 'ipad', '--live', '--playwright',
                                          '--downloads', folder, '--detector', __file__]))
             receiver = WirelessVisit(live_app=app, preview=True)
@@ -351,7 +381,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             errors = []
             def simulate(args, stopped, update):
                 try:
-                    for i, outcome in enumerate((first, 'no_match'), 1):
+                    for i, outcome in enumerate((first, 'no_match', 'poor_quality', 'no_match'), 1):
                         update('selected' if i == 1 else 'retake', [bytes([i])], 250, time.monotonic()-.25)
                         run = app.current
                         recorded.append(run.id)
@@ -377,16 +407,16 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                             app.chrome(run)
                         self.assertFalse(photo.exists())
                         self.assertEqual((run.photos, run.hashes), ([], []))
-                        if i < 2:
+                        if i < 4:
                             self.assertEqual(run.phase, 'retrying')
-                            self.assertTrue(receiver.retry.wait(1))
+                            self.assertTrue(receiver.retry.is_set())
                             receiver.display_view(run)
                             self.assertEqual(receiver.status, 'recapturing')
                             self.assertEqual(receiver.diagnostics()['retryReason'], outcome)
-                    self.assertEqual(run.phase, 'no_match')
+                    self.assertEqual(run.phase, 'exhausted')
                     receiver.display_view(run)
                     self.assertTrue(receiver.frames.failed_visit)
-                    self.assertFalse(receiver.retry.wait(.25))
+                    self.assertFalse(receiver.retry.is_set())
                     update('retake', [b'bad'], 250, time.monotonic()-.25)
                     self.assertIs(app.current, run)
                     self.assertEqual(receiver.visit_count, 1)
@@ -407,8 +437,8 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                 watcher.join(1)
             if errors:
                 raise errors[0]
-            self.assertEqual(len(set(recorded)), 2)
-            self.assertEqual(receiver.submissions, 3)
+            self.assertEqual(len(set(recorded)), 4)
+            self.assertEqual(receiver.submissions, 5)
 
     async def test_uncertain_search_or_report_failure_never_schedules_a_retake(self):
         receiver = self.receiver()

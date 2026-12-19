@@ -23,11 +23,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import qrcode
 from qrcode.image.svg import SvgPathImage
 
-from mirror_reveal import MAX_ATTEMPTS, Installation, background, retry_remaining, settings, warm_reader
+from mirror_reveal import MAX_ATTEMPTS, Installation, background, settings, warm_reader
 from reveal_codex import JobError
 from mirror_terminal import Console, log
 
-SITE = 'https://p3rciv3l.github.io/mosaic/?v=17'
+SITE = 'https://p3rciv3l.github.io/mosaic/?v=18'
 START_DELAY = 10
 LINK_TIMEOUT = 30
 PORT = 8879
@@ -61,15 +61,18 @@ def check_setup():
         'test_uploads',
         'test_ipad.PeerTests.test_live_start_waits_ten_seconds_discards_setup_video_and_keeps_pinging',
         'test_ipad.PeerTests.test_wifi_gaps_pause_then_recover_or_timeout_at_thirty_seconds',
-        'test_ipad.PeerTests.test_retry_waits_at_least_five_seconds_after_confirmed_failure',
+        'test_ipad.PeerTests.test_retry_is_immediate_and_cleared_on_departure',
+        'test_ipad.PeerTests.test_four_fresh_attempts_then_wait_for_departure',
+        'test_ipad.PeerTests.test_final_source_failure_waits_for_next_person',
+        'test_ipad.PeerTests.test_completed_report_without_a_person_retries_even_with_an_exact_image',
         'test_ipad.PeerTests.test_ipad_reconnect_keeps_one_chrome_attachment_and_requires_a_fresh_match',
         'test_return_visits',
         'test_ipad.PeerTests.test_prearranged_session_needs_live_entry_and_one_fresh_selection_per_visit',
         'test_research_latency.ReportTests.test_luna_gets_source_text_and_only_the_matched_credit_without_web_search',
+        'test_research_latency.ReportTests.test_single_source_first_list_recovers_a_shortened_extensionless_image',
         'test_research_latency.SchedulingTests.test_one_good_source_launches_eight_and_a_line_arrives_before_the_rest',
         'test_continuous_research',
         'test_source_recovery',
-        'test_ipad.PeerTests.test_source_result_survives_cleanup_and_clears_without_name_receipt',
     ])
     if not unittest.TextTestRunner(buffer=True).run(checks).wasSuccessful():
         raise SystemExit('Local checks failed.')
@@ -395,8 +398,6 @@ class WirelessVisit:
             # and the matching acknowledgment before research can revise it.
             with run.lock:
                 view = run.screen()
-                if run.phase == 'retrying' and not self.retry.is_set():
-                    self.remaining = math.ceil(retry_remaining(run, time.monotonic()))
                 self.timings = {k: run.timings[k] for k in OPERATOR_TIMINGS if k in run.timings}
                 self.painted = run.painted_ms
                 if run.revision:
@@ -423,13 +424,13 @@ class WirelessVisit:
         elif status == 'retrying' and self.retry.is_set():
             status = 'recapturing'
         elif status in ('blocked', 'no_match', 'poor_quality', 'picker_timeout', 'start_timeout',
-                        'complete', 'source_found', 'source_unavailable', 'source_unconfirmed'):
+                        'complete', 'exhausted'):
             self.last_outcome = status
         elif not run and self.last_visit and not self.last_outcome:
             self.last_outcome = 'not_shown'
         if status == 'wait_clear' and self.last_outcome and self.last_outcome != 'revealed':
             status = self.last_outcome
-        self.frames.failed_visit = app.args.live and status in ('no_match', 'poor_quality')
+        self.frames.failed_visit = app.args.live and status == 'exhausted'
         if status == 'browser' and run:
             if 'reportRequested' in run.timings:
                 status = 'report_pending'
@@ -440,7 +441,7 @@ class WirelessVisit:
             elif 'pickerRequested' in run.timings:
                 status = 'opening_picker'
         self.status = status
-        self.retry_reason = run.note if run and run.phase == 'retrying' else ''
+        self.retry_reason = run.note if run and run.phase in ('retrying', 'exhausted') else ''
         return view
 
     def diagnostics(self):
@@ -663,7 +664,7 @@ class Station:
             if self.live_app:
                 html = html.replace('<details id="uploads" hidden>', '<details id="uploads">')
                 html = html.replace('Wireless rehearsal', 'Live visits').replace(
-                    'Fictional results only.', 'Verbal consent before entry. Up to two automatic searches per visit.')
+                    'Fictional results only.', 'Verbal consent before entry. Up to four automatic searches per visit.')
             return web.Response(text=html, content_type='text/html')
         if request.path == '/qr':
             if self.visit:

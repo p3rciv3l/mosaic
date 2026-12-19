@@ -22,22 +22,17 @@ import time
 from mirror_capture import DEFAULT_MODEL, FACE_MODEL
 from mirror_desktop import DesktopTest
 from mirror_download import download, wait_for_pdf
-from mirror_foreground import RETRY_DELAY
 from mirror_live import current_capture, follow, select_burst
 from mirror_presence import Config
 from mirror_prompt import confirm
 from mirror_queue import sha256_image
 import reveal_codex as codex
 from reveal_research import MAX_AGENTS, Research, ShownFacts, Visit
-from reveal_sources import MAX_REPORT, Page, read_report, space, warm_reader
+from reveal_sources import MAX_REPORT, NoSources, Page, read_report, space, warm_reader
 
 STATIC = Path(__file__).resolve().with_name('static')
 NAME_TARGET_MS = 45_000
-MAX_ATTEMPTS = 2
-
-
-def retry_remaining(run, now):
-    return max(0, run.started + run.timings['retryQueued'] + RETRY_DELAY - now)
+MAX_ATTEMPTS = 4
 
 
 def background(fn, *args):
@@ -191,16 +186,12 @@ class Installation:
                         or display_stale):
                     self.end(run)
                     continue
-                if run.phase == 'retrying':
-                    if not retry_remaining(run, now):
-                        self.args.retry.set()
-                elif run.phase in ('complete', 'no_match', 'blocked'):
+                if run.phase in ('complete', 'no_match', 'blocked'):
                     if self.finished_at is None:
                         self.finished_at = now
                         print(f'Visit {run.phase}. Timings in seconds except steadyMs {run.timings}', flush=True)
-                    result = bool(run.name) or run.source_title is not None
-                    delay = 14 if result else 5
-                    if now - self.finished_at >= delay and (not result or not self.args.tracking):
+                    delay = 14 if run.name else 5
+                    if now - self.finished_at >= delay and (not run.name or not self.args.tracking):
                         self.end(run)
 
     def end(self, run):
@@ -220,6 +211,8 @@ class Installation:
                     if self.history:
                         self.history.save(run)
                     run.stop()
+                    if getattr(self.args, 'retry', None) is not None:
+                        self.args.retry.clear()
                 if self.args.once and self.consumed:
                     self.close_camera('finished')
 
@@ -291,7 +284,6 @@ class Installation:
                                 or not self.args.retry.is_set()):
                             return
                         self.end(run)
-                        self.args.retry.clear()
                         self.attempt += 1
                         run = None
                     elif not run:
@@ -454,17 +446,20 @@ class Installation:
             self.fail(run, exc)
 
     def finish_attempt(self, run, outcome):
-        """Retry only a definitive failure, never an uncertain submission or a report."""
+        """A confirmed miss permits a fresh capture of the tracked visitor only."""
         if not getattr(self.args, 'foreground', False) or not self.args.live:
             run.status(outcome)
             return
         with run.lock:
             submitted = 'searchStarted' in run.timings
-            if run.cancel.is_set():
+            if run.cancel.is_set() or run.name or run.phase in ('retrying', 'exhausted'):
                 return
             expected = ('no_match',) if submitted else ('poor_quality', 'picker_timeout', 'start_timeout')
-            if run.name or 'reportRequested' in run.timings or outcome not in expected:
+            researched = (outcome == 'unresolved' and run.pdf_hash and 'researchComplete' in run.timings)
+            if not researched and ('reportRequested' in run.timings or outcome not in expected):
                 run.status('blocked')
+                return
+            if run is not self.current or self.shutdown.is_set():
                 return
             if run.scratch:
                 run.scratch.cleanup()
@@ -472,12 +467,13 @@ class Installation:
             run.photos.clear()
             run.hashes.clear()
             if self.attempt >= MAX_ATTEMPTS:
-                run.status(outcome)
+                run.status('exhausted', outcome)
+                print(f'All {MAX_ATTEMPTS} tries ended without verified information.', flush=True)
                 return
-            # elapsed() rounds to hundredths, which can release a retake early.
             run.timings['retryQueued'] = time.monotonic() - run.started
             run.status('retrying', outcome)
-            print(f'Attempt {self.attempt} ended ({outcome}). Waiting {RETRY_DELAY} s before a new photo.', flush=True)
+            self.args.retry.set()
+            print(f'Try {self.attempt} ended ({outcome}). Taking the next clear photo.', flush=True)
 
     def fail(self, run, exc):
         if not run.cancel.is_set():
@@ -607,8 +603,14 @@ class Installation:
     def report(self, run, pdf):
         run.status('reading', 'Reading report links.')
         run.timings['reportParseStarted'] = round(time.monotonic() - run.started, 4)
+        wireless = self.args.live and getattr(self.args, 'foreground', False)
         try:
             leads = read_report(pdf)
+        except NoSources as exc:
+            if not wireless:
+                self.fail(run, exc)
+                return
+            leads = []
         except Exception as exc:
             self.fail(run, exc)
             return
@@ -621,7 +623,9 @@ class Installation:
             if run.scratch:
                 run.scratch.cleanup()
                 run.scratch = None
-            Research(run, self.args.workers, self.args.model, continuous=self.args.live).begin(leads)
+            research = Research(run, self.args.workers, self.args.model, continuous=self.args.live,
+                                on_unresolved=self.finish_attempt if wireless else None)
+            research.begin(leads)
 
 
 def rehearse(run):

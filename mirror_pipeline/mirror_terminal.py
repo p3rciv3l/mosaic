@@ -27,13 +27,11 @@ STAGES = {
     'report_pending': 'Waiting for PimEyes to generate the PDF.',
     'reading': 'Reading public source links from the verified PDF.',
     'research': 'Checking public sources and supporting evidence.',
-    'source_pending': 'Report result found. Checking the source and related pages.',
-    'source_found': 'Verified the report image on a public page. Sending the source to the iPad.',
-    'source_unavailable': 'Report result found. Could not read the source page.',
-    'source_unconfirmed': 'Report result found. Could not verify the image on the page.',
+    'unresolved': 'No verified information about the visitor.',
+    'exhausted': 'All four tries finished. Message stays up until the next visitor.',
     'sending': 'Sending the result. Waiting for the iPad to confirm display.',
     'revealed': 'iPad confirmed the name is on screen.',
-    'retrying': 'Waiting before a fresh photo.',
+    'retrying': 'Taking the next clear photo.',
     'recapturing': 'Waiting for a new steady photo of the same visitor.',
     'no_match': 'No usable match.',
     'poor_quality': 'Photo rejected for quality.',
@@ -116,8 +114,7 @@ class Console:
 
         remaining = state.get('remaining', 0)
         if remaining and remaining != self.remaining:
-            label = 'Tracking starts' if stage == 'starting' else 'Next photo eligible'
-            log('COUNTDOWN', f'{label} in {remaining} s.')
+            log('COUNTDOWN', f'Tracking starts in {remaining} s.')
         self.remaining = remaining
         restored = state.get('restored', 0)
         if restored and restored != self.restored:

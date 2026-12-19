@@ -14,6 +14,14 @@ from reveal_sources import Lead, Page, read_report, warm_reader
 
 
 class ReportTests(unittest.TestCase):
+    def test_single_source_first_list_recovers_a_shortened_extensionless_image(self):
+        image = 'https://example.org/image?id=123456789'
+        labels = f'Source URL: {PROFILE} Image URL: {image[:-4]}...'
+        pdf = report([image], image=PROFILE, labels=labels)
+        self.assertEqual(read_report(pdf), [Lead(PROFILE, (image,))])
+        wrong = report([image], image=ARTICLE, labels=labels)
+        self.assertEqual(read_report(wrong), [Lead(ARTICLE), Lead(image)])
+
     def test_extensionless_credits_still_require_the_printed_labels(self):
         image = 'https://example.org/asset'
         self.assertEqual(read_report(report([PROFILE], image=image)), [Lead(PROFILE, (image,))])

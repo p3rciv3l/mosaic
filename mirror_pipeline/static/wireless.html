@@ -61,7 +61,7 @@ const instructions={
   intake:['Selected','Preparing a single photo.'],
   capturing:['Checking detail','Checking the camera-resolution crop on this Mac.'],
   poor_quality:['Photo too blurry','PimEyes rejected the last photo. No attempts remain.'],
-  retrying:['Retrying','Waiting briefly before taking a fresh photo.'],
+  retrying:['Retrying','Taking the next clear photo.'],
   recapturing:['New photo','Waiting for a clear view of the same foreground face. Look toward the iPad.'],
   browser:['Opening search','Preparing the signed-in Chrome tab.'],
   opening_picker:['Opening picker','Waiting for Chrome to open the photo picker. No photo sent yet.'],
@@ -74,10 +74,8 @@ const instructions={
   handoff:['Checking movement','Keeping the screen clear while the foreground changes.'],
   reading:['Reading report','Stay in view.'],
   research:['Checking sources','Stay in view. The iPad will show verified results.'],
-  source_pending:['Report result found','Luna is checking the source and related pages.'],
-  source_found:['Image verified','The source is on the iPad. A verified name can replace it.'],
-  source_unavailable:['Report result found','The source page could not be read.'],
-  source_unconfirmed:['Report result found','The image could not be verified on the page.'],
+  unresolved:['No verified information','Checking for a fresh photo.'],
+  exhausted:['Four tries complete','The message stays on screen until the next visitor.'],
   complete:['No supported name','Source checks finished without enough evidence to display a name.'],
   revealed:['On screen','The iPad confirmed the name was displayed.'],
   blocked:['Search stopped','No result displayed. Check Terminal for the reason.'],
@@ -129,7 +127,7 @@ async function update(){
       const stages=[['selected','Frame'],['fileSelected','Photo'],['searchStarted','Search started'],
                     ['resultsVisible','Results'],['pdfVerified','PDF']];
       const times=stages.filter(([key])=>t[key]!=null).map(([key,label])=>label+' '+t[key].toFixed(2)+' s');
-      if(s.visits&&times.length)times.unshift('Visit '+s.visits+' · Attempt '+s.attempt+' of '+s.limit);
+      if(s.visits&&times.length)times.unshift('Try '+s.attempt+' of '+s.limit);
       el('timings').hidden=!times.length;
       el('timings').textContent=times.join(' · ');
       el('resolution').textContent=s.size?s.size+'  /  '+fps+' fps':'Waiting for video';

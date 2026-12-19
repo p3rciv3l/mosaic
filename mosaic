@@ -13,7 +13,7 @@ mosaic check       Verify setup and the research workflow without a live search
 mosaic status      Check the current session
 mosaic stop        End this session and disconnect the iPad
 
-Live modes can send up to two fresh photos per visit to PimEyes.
+Live modes can send up to four fresh photos per visit to PimEyes.
 Verified reports start public research with up to eight parallel workers.
 Obtain verbal consent before anyone enters view. Keep Terminal open.
 HELP
@@ -80,7 +80,7 @@ if [[ "$mode" == status || "$mode" == stop ]]; then
   exit 0
 fi
 if (( ${#flags} )); then
-  print 'LIVE · Checking Codex login and regular Chrome. A visit can use up to two searches.'
+  print 'LIVE · Checking Codex login and regular Chrome. A visit can use up to four searches.'
   if ! command -v codex >/dev/null; then
     print -u2 'Install the Codex CLI and run codex login to enable research.'
     exit 1

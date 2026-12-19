@@ -64,7 +64,7 @@ class TerminalTests(unittest.TestCase):
     def test_source_retry_and_early_workers_are_logged_once_without_urls(self):
         output = StringIO()
         console = Console()
-        state = dict(visits=1, attempt=1, limit=2, status='source_found',
+        state = dict(visits=1, attempt=1, limit=2, status='research',
                      workers=8, activeWorkers=2, timings=dict(firstScout=3.05),
                      sourceTitle='Private title', research=dict(peak=8, jobs=2,
                      lines=0, errors=0, sourceRetries=1, sourceIssue='timeout'))
@@ -74,7 +74,7 @@ class TerminalTests(unittest.TestCase):
         text = output.getvalue()
         self.assertEqual(text.count('Luna source search started at +3.05 s.'), 1)
         self.assertEqual(text.count('timeout  ·  page retries 1'), 1)
-        self.assertIn('Verified the report image', text)
+        self.assertIn('Checking public sources', text)
         self.assertNotIn('Private', text)
 
     def test_late_status_includes_fast_stages_once_per_attempt(self):

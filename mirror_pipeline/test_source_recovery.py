@@ -91,7 +91,7 @@ class SourceTests(unittest.TestCase):
         self.begin()
         try:
             self.assertTrue(ready.wait(1))
-            self.assertEqual(self.run.screen()['phase'], 'source_pending')
+            self.assertEqual(self.run.screen()['phase'], 'research')
             self.assertEqual(self.pool.peak_agents, 8)
             self.assertEqual(len({c.args[1] for c in self.scout.call_args_list}), 8)
             self.assertNotIn('firstSource', self.run.timings)
@@ -105,15 +105,14 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(self.run.screen(), dict(visit=self.run.id, name=NAME, facts=[]))
         self.assertLess(self.run.timings['firstScout'], self.run.timings['firstSource'])
 
-    def test_one_timeout_then_exact_image_without_a_name_is_a_result(self):
+    def test_one_timeout_then_exact_image_without_a_name_stays_private(self):
         self.get.side_effect = [ReadTimeoutError(None, CLUB, 'timeout'), (CLUB, PAGE)]
         self.begin()
         self.drain()
         self.assertEqual(self.get.call_count, 2)
         self.assertEqual(self.read.call_count, 2)
         self.discover.assert_not_called()
-        self.assertEqual(self.run.screen(), dict(visit=self.run.id, phase='source_found',
-                                                 sourceTitle='Studio Club'))
+        self.assertEqual(self.run.screen(), dict(visit=self.run.id, phase='complete'))
         self.assertFalse(self.run.name or self.run.anchors)
         self.run.history.save(self.run)
         self.assertFalse(self.run.history.saved)
@@ -149,7 +148,7 @@ class SourceTests(unittest.TestCase):
         self.get.return_value = (CLUB, PAGE.replace(b'portrait', b'different'))
         self.begin()
         self.drain()
-        self.assertEqual(self.run.screen(), dict(visit=self.run.id, phase='source_unconfirmed'))
+        self.assertEqual(self.run.screen(), dict(visit=self.run.id, phase='complete'))
         self.discover.assert_not_called()
 
     def test_bounded_retries_and_exhausted_network_outcome(self):
@@ -157,7 +156,7 @@ class SourceTests(unittest.TestCase):
         self.begin()
         self.drain()
         self.assertEqual(self.get.call_count, 3)
-        self.assertEqual(self.run.screen(), dict(visit=self.run.id, phase='source_unavailable'))
+        self.assertEqual(self.run.screen(), dict(visit=self.run.id, phase='complete'))
         self.assertEqual(self.run.source_retries, 2)
         self.assertEqual(self.run.source_issue, 'timeout')
         self.read.assert_not_called()
@@ -167,18 +166,20 @@ class SourceTests(unittest.TestCase):
         self.begin()
         self.drain()
         self.get.assert_called_once()
-        self.assertEqual(self.run.screen()['phase'], 'source_unavailable')
+        self.assertEqual(self.run.screen()['phase'], 'complete')
 
     def test_departure_cancels_retries_and_scouts(self):
-        waiting = threading.Event()
+        waiting, release = threading.Event(), threading.Event()
 
         def timeout(*args):
             waiting.set()
+            release.wait(2)
             raise TimeoutError()
         self.get.side_effect = timeout
         self.begin()
         self.assertTrue(waiting.wait(1))
         self.run.stop()
+        release.set()
         self.drain()
         self.get.assert_called_once()
         self.assertEqual(self.run.screen(), {})
@@ -195,7 +196,7 @@ class SourceTests(unittest.TestCase):
         self.get.return_value = (CLUB, PAGE.replace(b'Studio Club', b'private@example.org'))
         self.begin()
         self.drain()
-        self.assertEqual(self.run.screen(), dict(visit=self.run.id, phase='source_found', sourceTitle=''))
+        self.assertEqual(self.run.screen(), dict(visit=self.run.id, phase='complete'))
 
     def test_image_verification_distinguishes_query_based_assets(self):
         def matches(path):

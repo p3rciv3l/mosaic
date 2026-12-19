@@ -15,8 +15,7 @@ const stages={
   opening_picker:'Opening photo picker',uploaded:'Photo selected · Waiting for search',
   searching:'Searching',report_pending:'Waiting for the report',reading:'Reading the report',
   research:'Checking sources',sending:'Sending results',revealed:'Results on screen',
-  source_pending:'Result found · Checking sources',source_found:'Image verified on a public page',
-  source_unavailable:'Result found · Source unavailable',source_unconfirmed:'Result found · Image unverified',
+  unresolved:'No verified information',exhausted:'Waiting for the next person',
   poor_quality:'Photo too blurry',no_match:'No match',start_timeout:'Search didn’t start',
   picker_timeout:'Picker unavailable',blocked:'Search stopped',not_shown:'No result displayed',
   hidden:'Waiting for a clear view',wait_clear:'Waiting for departure',
@@ -24,28 +23,24 @@ const stages={
 };
 function showProgress(s,d){
   if(!s.preview||!s.active||!s.live)return;
-  const {status,attempt,limit,visits,empty,clearAfter,retryReason}=d;
+  const {status,attempt,limit,empty,clearAfter,retryReason}=d;
   const waiting=['opening','position','steady','face_camera','multiple','low_resolution','capturing'].includes(status);
   const retrying=status==='retrying'||status==='recapturing';
-  const final=attempt===limit&&['poor_quality','no_match','start_timeout','picker_timeout'].includes(status);
-  let label=waiting?'Next visit '+(visits+1):'Visit '+visits+' · Attempt '+attempt+' of '+limit;
+  let label=waiting?'Ready for the next person':'Try '+attempt+' of '+limit;
   let detail=stages[status]||'Waiting for a clear view';
   if(status==='starting'){
     label='Getting ready';
     detail='Tracking starts in '+d.remaining+' s';
   }
   if(status==='stalled')label='Connection paused';
-  if(waiting&&visits)label='Visit '+visits+' cleared · Next visit '+(visits+1);
   if(retrying){
-    label='Visit '+visits+' · Retry '+attempt+' of '+(limit-1);
-    const retry=d.remaining?'Retry in '+d.remaining+' s':'Hold steady for a new photo';
-    detail=(stages[retryReason]||'Try again')+' · '+retry;
+    label='Try '+(attempt+1)+' of '+limit;
+    detail=(stages[retryReason]||'Try again')+' · Hold steady for a new photo';
   }
-  if(final)detail+=' · Leave the frame for '+clearAfter+' s to reset';
   if(d.tracking==='body')label+=' · Body in view';
   else if(d.tracking==='face')label+=' · Face in view';
   if(empty>=.5){
-    label='Visit '+visits+' · Out of view';
+    label='Out of view';
     detail='Clearing in '+Math.max(0,clearAfter-empty).toFixed(1)+' s';
     s.away=true;
   }else if(s.away){
@@ -62,7 +57,7 @@ function showCamera(show){
 }
 toggle.onclick=()=>showCamera(!document.body.classList.contains('preview'));
 const next=$('#next'), label=$('#next span'), cancel=$('#cancel'), error=$('#error');
-const liveNotice='Get verbal consent before entry. Each visit can send up to two photos to PimEyes and display a name and public findings, including on return. The operator can review each upload on the Mac for 2 minutes. Matches can be wrong.';
+const liveNotice='Get verbal consent before entry. Each visit can send up to four photos to PimEyes and display a name and public findings, including on return. The operator can review each upload on the Mac for 2 minutes. Matches can be wrong.';
 const startLabels={'live':'Start live','camera-demo':'Start rehearsal','local':'Start diagnostics'};
 const installed=()=>navigator.standalone||matchMedia('(display-mode: standalone)').matches;
 const full=()=>installed()||document.fullscreenElement||document.webkitFullscreenElement;
@@ -298,7 +293,7 @@ async function preview(s){
   await waitForIce(pc);
   s.key=await makeKey(code);
   s.payload=await encrypt(s.key,pc.localDescription.sdp);
-  s.html=(await html).replace('<script>','<script src="ipad-display.js?v=6"></script><script>');
+  s.html=(await html).replace('<script>','<script src="ipad-display.js?v=7"></script><script>');
   if(current!==s)return;
   clearTimeout(s.timer);
   label.textContent=s.requested?startLabels[s.requested]:'Connect'; next.disabled=false;
