@@ -10,6 +10,8 @@ from mirror_ipad import Station, seal, unseal
 class MacTests(unittest.IsolatedAsyncioTestCase):
     async def start(self, live=False):
         app = Mock() if live else None
+        if live:
+            app.agent_settings.read.return_value = 'astra'
         self.station = Station('127.0.0.1', live_app=app, preview=True)
         self.client = TestClient(TestServer(self.station.mac_app()))
         await self.client.start_server()
@@ -45,6 +47,7 @@ class MacTests(unittest.IsolatedAsyncioTestCase):
             visit.run, visit.close = AsyncMock(), AsyncMock()
             for _ in range(2):
                 status = await (await self.client.get('/status', headers=self.host)).json()
+                self.assertEqual(status['nextMode'], 'astra')
                 code = status['code']
                 payload = seal(code, 'fake offer', b'offer')
                 reply = await self.client.post('/pair', headers=self.headers, data=payload)

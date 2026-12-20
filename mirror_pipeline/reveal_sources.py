@@ -26,6 +26,13 @@ class TemporarySourceError(Exception):
     """An upstream gateway or public web server is temporarily unavailable."""
 
 
+class PublisherError(ValueError):
+    """A non-retryable HTTP response. Keep URLs and page text out of logs."""
+
+    def __init__(self, status):
+        super().__init__(f'publisher HTTP {int(status)}')
+
+
 class NoSources(ValueError):
     """A readable report contained no usable public source links."""
 
@@ -88,6 +95,34 @@ class Lead:
     images: tuple = ()
 
 
+def report_url(raw):
+    # The export sometimes HTML-escapes query separators in PDF annotations.
+    return public_url(raw.replace('&amp;', '&')) if isinstance(raw, str) else ''
+
+
+def split_index(text, links):
+    """Validate the printed source-first index against the trailing annotations.
+
+    The gallery above it uses the opposite order. Never let the image at the
+    end of an index row become the credit for the next row's source.
+    """
+    rows = re.findall(r'(source|image)\s*URL:\s*(https?://\S+)', text, re.I)
+    if not rows or len(rows) % 2 or len(rows) > len(links):
+        return links, []
+    tail = links[-len(rows):]
+    for i, ((label, printed), uri) in enumerate(zip(rows, tail)):
+        if label.lower() != ('image' if i % 2 else 'source'):
+            return links, []
+        if printed.endswith(('...', '…')):
+            # Truncation can cut through an HTML entity in the printed URL.
+            prefix = printed.removesuffix('...').removesuffix('…')
+            if not (uri.startswith(prefix) or uri.replace('&', '&amp;').startswith(prefix)):
+                return links, []
+        elif report_url(printed) != uri:
+            return links, []
+    return links[:-len(rows)], list(zip(tail[::2], tail[1::2]))
+
+
 def read_report(data):
     """Preserve the report's image/source pairs. Ignore internal jumps and summaries."""
     if len(data) > MAX_REPORT or not data.startswith(b'%PDF-'):
@@ -107,8 +142,8 @@ def read_report(data):
             action = action.get_object()
             if action.get('/S') != '/URI':
                 continue
-            uri = public_url(action.get('/URI'))
-            if uri and (not links or links[-1] != uri):
+            uri = report_url(action.get('/URI'))
+            if uri:
                 links.append(uri)
         # Only decode the page text if it could affect the result. A labelled
         # pair can change the classification of an extensionless image.
@@ -120,23 +155,16 @@ def read_report(data):
                 text = page.extract_text() or ''
             except Exception:
                 pass  # Unreadable font maps can still have usable annotations.
-        pairs = len(re.findall(r'Image\s*URL\s*Source\s*URL', text, re.I))
-        # A single-result export can contain only a source-first list. The
-        # printed image URL may be shortened and have no file extension.
-        if len(links) == 2 and not pairs:
-            rows = re.findall(r'(Source|Image)\s*URL:\s*(https?://\S+)', text, re.I)
-            if ([label.lower() for label, _ in rows] == ['source', 'image']
-                    and public_url(rows[0][1]) == links[0]
-                    and links[1].startswith(rows[1][1].rstrip('.…'))):
-                links.reverse()
-                pairs = 1
         if not links and not refs:
             links = [u for raw in re.findall(r'https?://[^\s<>"\]]+', text)
-                     if (u := public_url(raw.rstrip('.,;)')))]
+                     if (u := report_url(raw.rstrip('.,;)')))]
+        links, index = split_index(text, links)
+        indexed = {image for _, image in index}
+        pairs = len(re.findall(r'Image\s*URL\s*Source\s*URL', text, re.I))
         ordered_pairs = pairs > 0 and len(links) == pairs * 2
         pending = []
         for i, url in enumerate(links):
-            if MEDIA.search(url) or (ordered_pairs and i % 2 == 0):
+            if MEDIA.search(url) or url in indexed or (ordered_pairs and i % 2 == 0):
                 pending.append(url)
                 continue
             images = pages.setdefault(url, [])
@@ -144,6 +172,11 @@ def read_report(data):
                 if image not in images:
                     images.append(image)
             pending.clear()
+        for source, image in index:
+            if not MEDIA.search(source):
+                images = pages.setdefault(source, [])
+                if image not in images:
+                    images.append(image)
     if not pages:
         raise NoSources('No public source page links found. Check the PDF export.')
     return [Lead(url, tuple(images)) for url, images in pages.items()]
@@ -181,7 +214,9 @@ def get_html(url, cancel):
                     continue
                 if response.status in (502, 503, 504) and 'Retry-After' not in response.headers:
                     raise TemporarySourceError()
-                if (response.status != 200 or 'html' not in response.headers.get('Content-Type', '').lower()
+                if response.status != 200:
+                    raise PublisherError(response.status)
+                if ('html' not in response.headers.get('Content-Type', '').lower()
                         or response.headers.get('Content-Encoding', 'identity') != 'identity'):
                     raise ValueError('Source is unavailable or is not HTML')
                 data = response.read(MAX_PAGE + 1, decode_content=False)
@@ -210,11 +245,24 @@ def image_key(url):
     return p.hostname, unquote(p.path), p.query
 
 
+def profile_credit(tag):
+    """Only an individual portrait card can connect an author credit to an image."""
+    card = tag.find_parent(class_='author-info')
+    if card is None or 'avatar' not in tag.get('class', ()) or len(card.select('img')) != 1:
+        return ''
+    credits = card.select('a[rel~="author"]')
+    if len(credits) != 1:
+        return ''
+    name = space(credits[0].get_text(' '))
+    return name if 2 <= len(name.split()) <= 7 and len(name) <= 80 else ''
+
+
 def parse_page(url, data, images=()):
     soup = BeautifulSoup(data, 'html.parser')
     headings = [space(tag.get_text(' ')) for tag in soup.select('title,h1')][:8]
     portraits, links, extra, people = [], [], [], []
     paths = {image_key(img) for img in images}
+    matched_tags = {}
     matched_image = False
     for tag in soup.select('script[type="application/ld+json"]')[:10]:
         try:
@@ -238,6 +286,7 @@ def parse_page(url, data, images=()):
                 continue
             if candidate and image_key(candidate) in paths and urlsplit(candidate).path != '/':
                 matched_image = True
+                matched_tags.setdefault(image_key(candidate), []).append(tag)
                 alt = space(tag.get('alt'))
                 figure = tag.find_parent('figure')
                 caption = figure.find('figcaption') if figure else None
@@ -246,6 +295,9 @@ def parse_page(url, data, images=()):
                 if caption:
                     portraits.append(space(caption.get_text(' '))[:400])
                 break
+    for tags in matched_tags.values():
+        if len(tags) == 1 and (credit := profile_credit(tags[0])) and credit not in portraits:
+            portraits.append(credit)
     for tag in soup.select('a[href]')[:500]:
         try:
             link = public_url(urljoin(url, tag['href']))

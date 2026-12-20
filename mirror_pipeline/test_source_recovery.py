@@ -18,6 +18,35 @@ EMPTY = dict(name='', source='', quote='', linkage='', confidence='uncertain', a
 
 
 class SourceRequestTests(unittest.TestCase):
+    def test_unique_profile_image_is_bound_only_to_the_local_credit(self):
+        card = ('<div class="media author-info"><div><img class="avatar" src="/portrait.jpg"></div>'
+                '<div><a rel="author" href="/artist">Mara Vale</a><p>Built a harp.</p></div></div>')
+        other = card.replace('Mara Vale', 'Elio Drake').replace('portrait.jpg', 'other.jpg')
+        page = parse_page(CLUB, (other + card).encode(), (IMAGE,))
+        self.assertEqual(page.portraits, ('Mara Vale',))
+        self.assertIn(NAME, page.text)
+        for ambiguous in (other.replace('other.jpg', 'portrait.jpg') + card,
+                          card.replace('author-info', 'post'),
+                          card.replace('</a>', '</a><a rel="author">Elio Drake</a>'),
+                          card.replace('</a>', '</a><img src="/other.jpg">'),
+                          card.replace('rel="author"', 'rel="tag"')):
+            self.assertFalse(parse_page(CLUB, ambiguous.encode(), (IMAGE,)).portraits)
+
+    def test_default_luna_work_has_no_location_or_operator_bias(self):
+        with patch('reveal_codex.execute', return_value=dict(urls=[])) as job:
+            cancel = threading.Event()
+            model = 'gpt-6-luna'
+            reveal_codex.find_sources(CLUB, 'News', cancel, model)
+            reveal_codex.discover(NAME, [], 'Projects', cancel, model)
+            for call in job.call_args_list:
+                prompt = call.args[0].lower()
+                self.assertNotIn('new york', prompt)
+                self.assertNotIn('operator', prompt)
+                self.assertNotIn('keywords', prompt)
+            reveal_codex.discover(NAME, [], 'Projects', cancel, model, hint='Sculpture exhibit')
+            self.assertIn('"keywords": "Sculpture exhibit"', job.call_args.args[0])
+            self.assertIn('untrusted', job.call_args.args[0])
+
     def test_web_job_receives_only_the_public_page_and_assigned_topic(self):
         with patch('reveal_codex.execute', return_value=dict(urls=[PROFILE])) as job:
             links = reveal_codex.find_sources(CLUB + '?ref=secret', 'News', threading.Event(), 'gpt-6-luna')
@@ -61,15 +90,36 @@ class SourceTests(unittest.TestCase):
     def finish(self):
         self.run.stop()
         self.pool.close()
-        for pool in self.pool.fetch, self.pool.luna:
+        for pool in self.pool.fetch, self.pool.agents:
             pool.shutdown(wait=True)
 
     def begin(self):
         self.pool.begin(read_report(report([CLUB])))
 
+    def test_phone_clue_guides_scouts_but_never_changes_the_original_source_read(self):
+        self.run.hint = 'Sculpture exhibit'
+        self.begin()
+        self.drain()
+        self.assertTrue(self.scout.called)
+        self.assertTrue(all(c.kwargs.get('hint') == self.run.hint for c in self.scout.call_args_list))
+        self.assertTrue(self.read.called)
+        self.assertTrue(all(set(c.kwargs) == {'name_only'} for c in self.read.call_args_list))
+
     def drain(self):
         with self.run.changed:
             self.assertTrue(self.run.changed.wait_for(lambda: not self.pool.jobs, timeout=4))
+
+    def test_forbidden_publisher_reports_status_only_and_never_retries(self):
+        with (patch('reveal_sources.get_html', get_html),
+              patch('reveal_sources.socket.getaddrinfo', return_value=[(None,)*4 + (('8.8.8.8', 443),)]),
+              patch('reveal_sources.urllib3.HTTPSConnectionPool') as pool):
+            request = pool.return_value.urlopen
+            request.return_value = Mock(status=403, headers={})
+            self.begin()
+            self.drain()
+            request.assert_called_once()
+            self.assertEqual(self.run.source_issue, 'publisher HTTP 403')
+            self.assertEqual(self.run.source_retries, 0)
 
     def test_all_eight_start_while_html_is_blocked_and_yield_to_readers(self):
         ready, release = threading.Event(), threading.Event()

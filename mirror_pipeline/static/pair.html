@@ -28,7 +28,7 @@ textarea{width:80vw;max-width:36em;font:16px monospace;padding:12px;background:#
   }
   const proceed=document.querySelector('button');
   if(!proceed.hidden){
-    status.textContent='Updated live notice. The 2-minute limit applies only to dashboard previews. The Mac saves each photo selected for PimEyes for 24 hours, even with no match. Mosaic can send a public report image link to Google Lens. Get verbal consent before anyone enters view.';
+    status.textContent='Updated live notice. The 2-minute limit applies only to dashboard previews. The Mac saves each photo selected for PimEyes for 24 hours, even with no match. Retries can reuse earlier photos. Mosaic may use operator hints and send a public report image link to Google Lens. Get verbal consent before anyone enters view.';
     await new Promise(resolve=>{proceed.onclick=resolve});
     proceed.hidden=true;
     status.textContent='Connecting to your Mac…';

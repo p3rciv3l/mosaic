@@ -59,7 +59,7 @@ function showCamera(show){
 }
 toggle.onclick=()=>showCamera(!document.body.classList.contains('preview'));
 const next=$('#next'), label=$('#next span'), cancel=$('#cancel'), error=$('#error');
-const liveNotice='Get verbal consent before entry. Each visit can send up to four photos to PimEyes, send public report image links to Google Lens and display a name and public findings, including on return. The Mac saves each selected photo for 24 hours for review, even with no match. Matches can be wrong.';
+const liveNotice='Get verbal consent before entry. Each visit can send up to four photos to PimEyes, including earlier photos again on retries. Mosaic can send public report image links to Google Lens, use operator hints and display a name and public findings, including on return. The Mac saves each selected photo for 24 hours for review, even with no match. Matches can be wrong.';
 const startLabels={'live':'Start live','camera-demo':'Start rehearsal','local':'Start diagnostics'};
 function macSetup(){
   $('#key').hidden=true;

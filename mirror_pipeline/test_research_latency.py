@@ -1,11 +1,15 @@
 """Fictional PDFs and blocked source workers exercise the actual research scheduler."""
 from contextlib import ExitStack
+from io import BytesIO
 import json
 import subprocess
 import sys
 import threading
 import unittest
 from unittest.mock import patch
+
+from pypdf import PdfWriter
+from pypdf.annotations import Link
 
 from benchmark_research import ARTICLE, NAME, PROFILE, report
 import reveal_codex as codex
@@ -14,6 +18,20 @@ from reveal_sources import Lead, Page, read_report, warm_reader
 
 
 class ReportTests(unittest.TestCase):
+    def test_gallery_and_source_first_index_do_not_cross_pair_images(self):
+        photo = 'https://example.org/portrait.jpg?w=400&amp;q=75'
+        other = 'https://example.net/image/45124'
+        labels = (f'Image URL Source URL #1 Source URL: {PROFILE} Image URL: {photo.split("&")[0]}&am... '
+                  f'#2 Source URL: {ARTICLE} Image URL: {other[:-2]}...')
+        writer = PdfWriter(clone_from=BytesIO(report([PROFILE, ARTICLE], image=photo, labels=labels)))
+        del writer.pages[1]['/Annots']
+        for i, url in enumerate((other, ARTICLE, PROFILE, photo, ARTICLE, other)):
+            writer.add_annotation(1, Link(rect=(0, i*30, 160, i*30+20), url=url))
+        buf = BytesIO()
+        writer.write(buf)
+        self.assertEqual(read_report(buf.getvalue()), [
+            Lead(PROFILE, (photo.replace('&amp;', '&'),)), Lead(ARTICLE, (other,))])
+
     def test_single_source_first_list_recovers_a_shortened_extensionless_image(self):
         image = 'https://example.org/image?id=123456789'
         labels = f'Source URL: {PROFILE} Image URL: {image[:-4]}...'
@@ -122,7 +140,7 @@ class SchedulingTests(unittest.TestCase):
     def finish(self):
         self.visit.stop()
         self.release.set()
-        for pool in (self.research.fetch, self.research.luna):
+        for pool in (self.research.fetch, self.research.agents):
             pool.shutdown(wait=True)
 
     def test_profile_with_image_is_read_before_backlogged_articles(self):

@@ -8,6 +8,11 @@
 body{margin:0;background:#0b0b0b;color:#fafafa;font:18px/1.32 Helvetica,Arial,sans-serif;letter-spacing:-.035em}
 main{min-height:100dvh;display:grid;align-content:center;margin:auto;max-width:960px;padding:6vw}
 header{display:flex;justify-content:space-between;border-bottom:1px solid #414141;padding:0 0 16px;align-items:baseline}
+#health{display:flex;flex-wrap:wrap;gap:10px 28px;padding-top:20px}
+#health small{color:#ffc16a;display:flex;align-items:center;gap:8px}
+#health small::before{content:'';width:9px;height:9px;border-radius:50%;background:currentColor}
+#health .ok{color:#70e4a4}
+#health .error,#phase.error{color:#ff6b61}
 b{font-size:26px;letter-spacing:-.07em}
 small{font:12px ui-monospace,monospace;letter-spacing:.065em;text-transform:uppercase;color:#ff544a}
 h1{font-size:clamp(44px,6vw,86px);line-height:.94;letter-spacing:-.075em;margin:0}
@@ -28,6 +33,10 @@ button:disabled{opacity:.5;cursor:default}
 #cardError{color:#ff8279}
 code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:white;letter-spacing:.03em;margin-top:14px;user-select:all}
 #uploads{padding:16px 0;border-top:1px solid #414141}
+#phone{padding:16px 0;border-top:1px solid #414141}
+#phone summary{cursor:pointer;font-weight:600}
+#phone img{width:min(300px,100%);margin-top:14px}
+#phone p{max-width:62ch;font-size:15px}
 #uploads summary{cursor:pointer;font-weight:600}
 #uploads button{font:inherit;cursor:pointer;padding:5px 12px;margin-right:12px;border:0;border-radius:5px}
 #uploads p{max-width:none;font-size:15px;margin:14px 0}
@@ -42,6 +51,7 @@ code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:wh
 </style>
 <main>
 <header><b>Mosaic</b><small>Wireless rehearsal</small></header>
+<div id="health" role="status"><small id="camera">Checking camera</small><small id="search">Checking search</small></div>
 <section id="pair" hidden>
 <div><h1>Scan with<br>your iPad</h1>
 <p id="disconnected" hidden></p>
@@ -53,6 +63,11 @@ code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:wh
   <small id="resolution"></small><p id="help"></p>
   <p id="timings" hidden></p><p id="counts"></p>
 </div></section>
+<details id="phone" hidden>
+  <summary>Phone control</summary>
+  <p>Scan privately on the same trusted Wi-Fi. Anyone with this code can control the display until the receiver stops. Include operator guidance in verbal consent.</p>
+  <img id="phoneQr" alt="Phone control code">
+</details>
 <details id="card" hidden>
   <summary>Optional participant details</summary>
   <form id="readCard" autocomplete="off">
@@ -82,6 +97,10 @@ code{display:block;font:500 clamp(14px,2vw,20px) ui-monospace,monospace;color:wh
 </main>
 <script>
 const el=id=>document.getElementById(id);
+el('phone').ontoggle=()=>{
+  if(el('phone').open)el('phoneQr').src='/control-qr';
+  else el('phoneQr').removeAttribute('src');
+};
 let cardToken='',cardPhase='',receipt='';
 async function sendCard(action,fields={}){
   const token=cardToken;
@@ -152,7 +171,7 @@ const instructions={
   paired:['Paired','Keep Safari open. If the iPad shows a Start button, tap it to begin.'],
   starting:['Get ready','Tracking starts after the countdown.'],
   stalled:['Paused','Waiting up to 30 seconds for video or iPad check-ins to resume.'],
-  intake:['Selected','Preparing a single photo.'],
+  intake:['Selected','Preparing the current image and any earlier photos from this visit.'],
   capturing:['Checking detail','Checking the camera-resolution crop on this Mac.'],
   poor_quality:['Photo too blurry','PimEyes rejected the last photo. No attempts remain.'],
   retrying:['Next photo','The visitor can adjust their position before the next photo.'],
@@ -172,7 +191,7 @@ const instructions={
   exhausted:['Four tries complete','The message stays on screen until the next visitor.'],
   complete:['No supported name','Source checks finished without enough evidence to display a name.'],
   revealed:['On screen','The iPad confirmed the name was displayed.'],
-  blocked:['Search stopped','No result displayed. Check Terminal for the reason.'],
+  blocked:['Search stopped','Check Chrome and Terminal. Use Wipe & restart on the phone to start fresh.'],
   not_shown:['No result displayed','The visit ended before the iPad confirmed a result.'],
   no_match:['No match','The search returned no match. Nothing was displayed.'],
   hidden:['Paused','Waiting for a clear view of the foreground face.'],
@@ -190,15 +209,23 @@ const reasons={multiple:'More than one person detected.',jump:'Position changed 
                stall:'Video briefly stalled.',left:'Visit ended on the iPad.'};
 let stamp='',last=0,when=0;
 const footer=el('footer'), footerText=footer.textContent;
+function health(camera,signal,search,level){
+  el('camera').textContent=camera;
+  el('camera').className=signal;
+  el('search').textContent=search;
+  el('search').className=level;
+  el('phase').className=level==='error'?'error':'';
+}
 async function update(){
   try{
-    const response=await fetch('/status',{cache:'no-store'});
+    const response=await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(3500)});
     if(!response.ok)throw Error();
     const s=await response.json();
     showCard(s.participant);
     footer.textContent=footerText;
     el('pair').hidden=!s.code;
     el('live').hidden=!!s.code;
+    if(s.code)health('iPad disconnected','error','Search offline','error');
     if(s.code && s.stamp!==stamp){
       stamp=s.stamp;
       el('disconnected').hidden=!s.disconnected;
@@ -211,6 +238,16 @@ async function update(){
       const now=performance.now();
       const fps=when?Math.round(1000*(s.count-last)/(now-when)):0;
       const [title,hint]=instructions[s.status]||[s.status.replaceAll('_',' '),''];
+      const stalled=s.status==='stalled'||(when>0&&fps<=0);
+      const error=['blocked','picker_timeout','start_timeout','not_shown'].includes(s.status);
+      const idle=['position','steady','face_camera','low_resolution','multiple'].includes(s.status);
+      const work=['browser','opening_picker','uploaded','searching','report_pending','reading','research'].includes(s.status);
+      const activity=error?'Action needed':stalled?'Waiting for video':
+        s.status==='revealed'?'Display confirmed':idle?'Tracking active':
+        work?'Search in progress':s.status==='sending'?'Awaiting confirmation':'Search idle';
+      health(stalled?'Video paused':fps>0?'Camera live · '+fps+' fps':'Checking camera',
+        stalled?'error':fps>0?'ok':'',
+        activity,error?'error':stalled?'':idle||work||s.status==='revealed'?'ok':'');
       el('phase').textContent=s.remaining?title+' · '+s.remaining+' s':title;
       const why=s.status==='wait_clear'?reasons[s.reason]:'';
       const progress=s.empty>0?' Clearing in '+Math.max(0,s.clearAfter-s.empty).toFixed(1)+' s.':'';
@@ -225,13 +262,16 @@ async function update(){
       if(s.visits&&times.length)times.unshift('Try '+s.attempt+' of '+s.limit);
       el('timings').hidden=!times.length;
       el('timings').textContent=times.join(' · ');
-      el('resolution').textContent=s.size?s.size+'  /  '+fps+' fps':'Waiting for video';
+      el('resolution').textContent=s.size||'Waiting for video';
       const paint=s.painted!=null?' · Name displayed in '+(s.painted/1000).toFixed(2)+' s':'';
-      const workers=s.workers?' · '+s.activeWorkers+' of '+s.workers+' research workers active':'';
-      el('counts').textContent=s.count+' frames received · '+s.skipped+' skipped to keep video current'+workers+paint;
+      const team=s.agentMode==='astra'?'Astra Ultra + Fast':s.agentMode==='standard'?'Luna Fast':'research';
+      const workers=s.workers?' · '+s.activeWorkers+' of '+s.workers+' '+team+' workers active':'';
+      const findings=s.research?.lines?' · Findings shown '+s.research.lines:'';
+      el('counts').textContent=s.count+' frames received · '+s.skipped+' skipped to keep video current'+workers+paint+findings;
       last=s.count;when=now;
     }
   }catch{
+    health('Camera unconfirmed','error','Mac offline','error');
     showCard(null);
     el('live').hidden=el('pair').hidden=true;
     footer.textContent='Waiting for the Mac receiver to reconnect…';

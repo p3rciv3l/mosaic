@@ -252,12 +252,33 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(receiver.retry.is_set())
                     self.assertFalse(receiver.frames.failed_visit)
                 else:
-                    self.assertEqual(review.call_count, 1)
+                    with run.changed:
+                        self.assertTrue(run.changed.wait_for(lambda: 'astraReviewed' in run.timings, timeout=2))
+                    # A failed read may settle before its background review starts.
+                    self.assertIn(review.call_count, (1, 2))
                     self.assertEqual(review.call_args.args[2], 'gpt-6.3-astra')
                     self.assertEqual(view['name'], NAME)
                     self.assertFalse(receiver.retry.is_set())
                     self.assertFalse(receiver.frames.failed_visit)
                 app.end(run)
+
+    async def test_final_technical_timeout_does_not_claim_an_unsuccessful_search(self):
+        receiver = self.receiver()
+        for reason in ('picker_timeout', 'start_timeout'):
+            run = Visit()
+            run.status('exhausted', reason)
+            self.assertEqual(receiver.display_view(run)['phase'], 'blocked')
+            self.assertEqual(receiver.status, 'blocked')
+            self.assertEqual(run.phase, 'exhausted')
+        run = Visit()
+        run.timings.update(firstSource=1, firstNameRead=2, firstWorkRead=3)
+        run.status('exhausted', 'unresolved')
+        self.assertEqual(receiver.display_view(run)['phase'], 'blocked')
+        run = Visit()
+        run.source_issue = 'publisher HTTP 403'
+        run.timings.update(firstSource=1, firstNameRead=2, firstNameResponse=3)
+        run.status('exhausted', 'unresolved')
+        self.assertEqual(receiver.display_view(run)['phase'], 'exhausted')
 
     async def test_final_source_failure_waits_for_next_person(self):
         from benchmark_research import report
@@ -274,9 +295,9 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             app.report(run, report(['https://example.org/one','https://example.org/two']))
             with run.changed:
                 self.assertTrue(run.changed.wait_for(lambda: 'researchComplete' in run.timings, timeout=2))
-        self.assertEqual(receiver.display_view(run)['phase'], 'exhausted')
+        self.assertEqual(receiver.display_view(run)['phase'], 'blocked')
         self.assertFalse(receiver.retry.is_set())
-        self.assertTrue(receiver.frames.failed_visit)
+        self.assertFalse(receiver.frames.failed_visit)
         app.finished_at, app.last_display = 100, 145
         with patch('mirror_reveal.time') as clock, patch.object(app.shutdown, 'wait', side_effect=[False, True]):
             clock.monotonic.return_value = 145
@@ -379,7 +400,10 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(first=first):
                 await self.check_four_attempts(first)
 
-    async def check_four_attempts(self, first):
+    async def test_video_gap_discards_prior_photos_and_operator_hint(self):
+        await self.check_four_attempts('no_match', gap_after=2)
+
+    async def check_four_attempts(self, first, gap_after=None):
         with (patch('mirror_reveal.FACE_MODEL', Path(__file__)),
               patch('mirror_playwright.SessionBrowser'), tempfile.TemporaryDirectory() as folder):
             app = Installation(settings(['--source', 'ipad', '--live', '--playwright',
@@ -402,6 +426,12 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                         run = app.current
                         recorded.append(run.id)
                         self.assertEqual(app.attempt, i)
+                        cutoff = gap_after if gap_after and i > gap_after else 0
+                        self.assertEqual(run.frames, tuple(bytes([n]) for n in range(i, cutoff, -1)))
+                        if i == 1:
+                            run.hint = 'Fictional exhibit'
+                        self.assertEqual(run.hint, '' if cutoff else 'Fictional exhibit')
+                        self.assertEqual(app.args.clear_after, 3)
                         self.assertEqual(receiver.diagnostics()['attempt'], max(1, i-1))
                         self.assertFalse(receiver.retry.is_set())
                         receiver.submit(run, time.monotonic())
@@ -431,12 +461,15 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(receiver.remaining, 3)
                             update('retake', [b'early'], 250, time.monotonic()-.25)
                             self.assertIs(app.current, run)
+                            if i == gap_after:
+                                update('uncertain')
                             clock.return_value += 3.25
                             receiver.last_ping = time.monotonic()
                             receiver.display_view(run)
                             self.assertEqual(receiver.status, 'recapturing')
                             self.assertEqual(receiver.diagnostics()['retryReason'], outcome)
                     self.assertEqual(run.phase, 'exhausted')
+                    self.assertFalse(run.frames)
                     receiver.display_view(run)
                     self.assertTrue(receiver.frames.failed_visit)
                     self.assertFalse(receiver.retry.is_set())
@@ -445,6 +478,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(receiver.visit_count, 1)
                     update('cleared')
                     update('selected', [b'fresh'], 250, time.monotonic()-.25)
+                    self.assertEqual(app.current.frames, (b'fresh',))
                     receiver.submit(app.current, time.monotonic())
                     receiver.display_view(app.current)
                     self.assertFalse(receiver.frames.failed_visit)

@@ -10,10 +10,11 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from mirror_agents import Model
 from mirror_desktop import AppServer
 from mirror_download import completed_pdf
 from mirror_terminal import log
-from reveal_codex import JobError, record
+from reveal_codex import FAST_MODELS, JobError, record
 from reveal_sources import lens_image, read_report
 
 
@@ -35,17 +36,19 @@ class LensAgent(AppServer):
     """Astra chooses among observed publisher links. It cannot change the image or repeat a search."""
 
     def search_once(self, lookup, cancel, model):
+        config = Model.resolve(model)
         deadline = time.monotonic() + 22
         self._call('initialize', dict(clientInfo=dict(name='mosaic_lens', title='Mosaic Lens', version='1.0'),
                                       capabilities={'experimentalApi': True}), cancel, deadline)
         self._send(method='initialized', params={})
-        result = self._call('thread/start', dict(model=model, ephemeral=True, cwd=str(self.cwd),
+        result = self._call('thread/start', dict(model=config.name, ephemeral=True, cwd=str(self.cwd),
                             approvalPolicy='never', sandbox='read-only', dynamicTools=[LENS_TOOL]),
                             cancel, deadline)
         if result['thread'].get('ephemeral') is not True:
             raise JobError('Lens requires an ephemeral session.')
         self.thread = result['thread']['id']
-        self._start(LENS_REQUEST, LENS_RESPONSE, cancel, deadline)
+        self.tier = 'priority' if config.name in FAST_MODELS else None
+        self._start(LENS_REQUEST, LENS_RESPONSE, cancel, deadline, effort=config.effort)
         while True:
             message = self._next(cancel, deadline)
             params = message.get('params', {})
@@ -84,13 +87,14 @@ def astra_search(lookup, cancel, model='gpt-6.3-astra'):
 
 def parallel_search(session, model, run, image):
     """The live agent delegates exactly one browser action to the owning Chrome thread."""
+    cancel = run.research.closed if run.research else run.cancel
     def google():
-        if run.cancel.is_set() or run.hidden or run.consent.get('googleLens') is not True:
+        if cancel.is_set() or run.cancel.is_set() or run.hidden or run.consent.get('googleLens') is not True:
             raise JobError('Lens visit ended.')
         log('LENS', 'Astra requested Google Lens for the verified report image.')
         return session.image_sources(run, image)
     try:
-        pages = astra_search(google, run.cancel, model)
+        pages = astra_search(google, cancel, model)
     except Exception:
         if not run.cancel.is_set():
             log('LENS', 'Astra Lens job ended without results. Report checks continue.')

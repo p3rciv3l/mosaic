@@ -41,7 +41,7 @@ class ContinuousTests(unittest.TestCase):
     def finish(self):
         self.research.close()
         self.release.set()
-        for pool in (self.research.fetch, self.research.luna):
+        for pool in (self.research.fetch, self.research.agents):
             pool.shutdown(wait=True)
         self.run.stop()
 

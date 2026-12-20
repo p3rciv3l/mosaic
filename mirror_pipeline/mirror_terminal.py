@@ -5,6 +5,8 @@ import json
 import time
 from urllib.request import urlopen
 
+from mirror_agents import ASTRA, LABELS
+
 STAGES = {
     'mac_ready': 'Mac preview ready. Click Start camera in the Mosaic window.',
     'waiting': 'Scan the QR in Safari on the iPad.',
@@ -51,6 +53,7 @@ MILESTONES = {
     'fileSelected': 'Photo selected in Chrome',
     'searchStarted': 'Search started',
     'resultsVisible': 'Results visible',
+    'publicLinks': 'Visible source links sent to research',
     'reportRequested': 'PDF requested',
     'pdfVerified': 'PDF verified',
     'report': 'Report parsed',
@@ -61,8 +64,8 @@ MILESTONES = {
     'astraStarted': 'Astra checking publisher credits',
     'astraReviewed': 'Astra review finished',
     'astraApproved': 'Astra and publisher evidence agree',
-    'astraFailed': 'Astra review failed. Name withheld',
-    'astraUnresolved': 'Insufficient agreement after Astra review. Name withheld',
+    'astraFailed': 'Attribution check unavailable. Other research continues',
+    'astraUnresolved': 'No supported correction from Astra',
     'firstDiscovery': 'Parallel discovery started',
     'firstFactPainted': 'First finding displayed on iPad',
 }
@@ -89,6 +92,8 @@ class Console:
         if stage in ('waiting', 'mac_ready') and self.stage != stage:
             self.visit = self.last_hint = None
             self.restored = self.countdown = 0
+            if state.get('nextMode') in LABELS:
+                log('RESEARCH', 'Next visitor · ' + LABELS[state['nextMode']])
             if state.get('disconnected'):
                 log('SESSION', state['disconnected'])
         visit = state.get('visits', 0)
@@ -101,12 +106,16 @@ class Console:
             self.restored = 0
             self.reported.clear()
             log('VISIT', f'{visit}  ·  attempt {attempt} of {state["limit"]}')
+            if state.get('agentMode') in LABELS:
+                log('RESEARCH', LABELS[state['agentMode']])
         # Very short stages may finish between polls. Keep their elapsed times
         # available both here and when an operator joins via mosaic status.
         if visit and key == self.visit:
             for field, label in MILESTONES.items():
                 if field in timings and field not in self.reported:
                     self.reported.add(field)
+                    if field == 'firstScout' and state.get('agentMode') == ASTRA:
+                        label = 'Astra source search started'
                     log('TIMING', f'{label} at +{timings[field]:.2f} s.')
         if stage != self.stage and (stage not in GUIDANCE or self.last_hint is None or now-self.last_hint >= 1):
             self.stage = stage

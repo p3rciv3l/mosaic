@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from functools import partial
 import io
+import json
 from pathlib import Path
 import re
 import shlex
@@ -192,6 +193,189 @@ class PlaywrightTests(unittest.TestCase):
         self.assertEqual(self.report.read_bytes(),self.pdf)
         with self.assertRaises(JobError):
             self.search()
+
+    def test_background_picker_gets_visible_before_file_selection(self):
+        self.page.evaluate("""() => {
+            Object.defineProperty(document, 'hidden', {value:true, writable:true});
+            const field = document.querySelector('input[multiple]');
+            const accept = field.onchange;
+            field.onchange = e => {if (!document.hidden) accept.call(field, e)};
+        }""")
+        def foreground():
+            self.page.evaluate('document.hidden = false')
+        with patch.object(self.page, 'bring_to_front', side_effect=foreground) as front:
+            self.assertEqual(self.search(timeout=1.5)['status'], 'downloaded')
+            front.assert_called_once()
+        self.assertEqual(self.page.evaluate('counts.submit'), 1)
+
+    def batch(self):
+        run = self.run_visit
+        run.consent['cumulative'] = True
+        for index in (2, 3):
+            path = self.photo.with_name(f'frame-0{index}.jpg')
+            cv2.imwrite(str(path), np.full((96,128,3), index, dtype=np.uint8))
+            run.photos.append(path)
+            run.hashes.append(sha256_image(path))
+        run.frames = tuple(path.read_bytes() for path in run.photos)
+        run.on_upload = Mock()
+        return run
+
+    def test_cumulative_retry_uses_one_picker_and_one_search(self):
+        run = self.batch()
+        self.assertEqual(self.search()['status'], 'downloaded')
+        self.assertEqual(len(run.frames), 3)
+        self.assertEqual(self.page.locator('input[multiple]').evaluate('el => el.files.length'), 3)
+        self.assertEqual(self.page.evaluate('counts.submit'), 1)
+        run.on_upload.assert_called_once_with(self.photo, run.hashes[:1])
+
+    def test_unsubmitted_batch_timeout_requests_fresh_single_instead_of_repeating_batch(self):
+        run = self.batch()
+        self.page.set_content(fixture(self.pdf).replace("document.querySelector('dialog').showModal();", ''))
+        with self.assertRaisesRegex(JobError, 'waiting for Start Search'):
+            self.search(timeout=.35)
+        self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=0, report=0, pdf=0))
+        self.assertNotIn('searchStarted', run.timings)
+        self.assertIn('startTimedOut', run.timings)
+        run.status('retrying', 'start_timeout')
+        self.assertTrue(run.retry_state.single_only)
+        self.assertEqual(run.frames, (self.photo.read_bytes(),))
+
+    def test_phone_reloads_without_rescanning_and_sends_only_current_commands(self):
+        html = (Path(__file__).parent / 'static/control.html').read_text()
+        page = self.page
+        page.set_viewport_size(dict(width=375, height=740))
+        url = 'http://mosaic.test/control'
+        commands, auth = [], []
+
+        def handle(route):
+            request = route.request
+            if request.method == 'GET':
+                return route.fulfill(content_type='text/html', body=html)
+            auth.append(request.headers.get('authorization'))
+            data = request.post_data_json
+            if data['action'] == 'status':
+                state = dict(stage='Name on screen', target=f'visit.{len(commands)}',
+                             attempt=1, number=1, vote=True, hint=True)
+            else:
+                commands.append(data)
+                state = dict(ok=True)
+            route.fulfill(content_type='application/json', body=json.dumps(state))
+
+        page.route(url, handle)
+        page.goto(url + '#fixture-key')
+        page.get_by_text('Connected', exact=True).wait_for()
+        self.assertEqual(page.url, url)
+        self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+        page.locator('#incorrect').click()
+        page.locator('#hint').fill('Public exhibition')
+        page.locator('#send').click()
+        page.wait_for_function("!document.querySelector('#correct').disabled")
+        page.reload()
+        page.get_by_text('Connected', exact=True).wait_for()
+        page.locator('#correct').click()
+        page.locator('#wipe').click()
+        page.get_by_text('Starting over.', exact=True).wait_for()
+        self.assertEqual(set(auth), {'Bearer fixture-key'})
+        self.assertEqual(commands, [dict(action='incorrect', target='visit.0'),
+                                    dict(action='hint', target='visit.1', hint='Public exhibition'),
+                                    dict(action='correct', target='visit.2'),
+                                    dict(action='wipe', target='visit.3')])
+
+    def test_phone_switches_only_the_next_team_and_shows_the_saved_choice(self):
+        url = 'http://mosaic.test/control'
+        html = (Path(__file__).parent / 'static/control.html').read_text()
+        state = dict(stage='Searching', target='fake.0.0', attempt=1, number=2,
+                     nextMode='standard', activeMode='standard', hint=True)
+        commands = []
+
+        def handle(route):
+            if route.request.method == 'GET':
+                return route.fulfill(content_type='text/html', body=html)
+            data = route.request.post_data_json
+            if data['action'] == 'status':
+                return route.fulfill(json=state)
+            commands.append(data)
+            state['nextMode'] = data['mode']
+            route.fulfill(json=dict(ok=True))
+
+        page = self.page
+        page.set_viewport_size(dict(width=320, height=640))
+        page.route(url, handle)
+        page.goto(url + '#test')
+        switch = page.get_by_role('switch', name='Astra Ultra + Fast')
+        page.locator('#hint').fill('Test project')
+        switch.click()
+        page.get_by_text('Now · Luna · 8 + Astra review / Next · Astra · 20', exact=True).wait_for()
+        self.assertTrue(switch.is_checked())
+        self.assertEqual(page.locator('#hint').input_value(), 'Test project')
+        self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+        state.clear()
+        state.update(stage='Waiting for iPad', nextMode='astra')
+        page.reload()
+        page.get_by_text('Next · Astra · 20', exact=True).wait_for()
+        self.assertTrue(switch.is_checked())
+        self.assertTrue(page.locator('#wipe').is_disabled())
+        switch.click()
+        page.get_by_text('Next · Luna · 8 + Astra review', exact=True).wait_for()
+        self.assertFalse(switch.is_checked())
+        self.assertEqual(commands, [dict(action='agents', mode='astra'), dict(action='agents', mode='standard')])
+
+    def test_phone_keeps_camera_and_search_status_separate(self):
+        url = 'http://mosaic.test/control'
+        html = (Path(__file__).parent / 'static/control.html').read_text()
+        state = dict(stage='Search stopped', target='fake.0.0', attempt=1, number=2)
+        def handle(route):
+            if route.request.method == 'GET':
+                return route.fulfill(content_type='text/html', body=html)
+            route.fulfill(json=state)
+        page = self.page
+        page.route(url, handle)
+        page.goto(url + '#test')
+        page.get_by_text('Search stopped', exact=True).wait_for()
+        self.assertEqual(page.locator('#camera').inner_text().lower(), 'ipad camera live')
+        state.update(stage='Waiting for visitor', attempt=0)
+        page.evaluate('refresh()')
+        self.assertEqual(page.locator('#stage').inner_text(), 'Last search stopped')
+        state.update(number=3, attempt=1, stage='Searching')
+        page.evaluate('refresh()')
+        self.assertEqual(page.locator('#stage').inner_text(), 'Searching')
+        state.clear()
+        state.update(stage='Waiting for iPad')
+        page.evaluate('refresh()')
+        self.assertEqual(page.locator('#camera').inner_text().lower(), 'no live ipad feed')
+        self.assertTrue(page.locator('#wipe').is_disabled())
+
+    def test_mac_dashboard_distinguishes_working_video_from_stopped_search(self):
+        html = (Path(__file__).parent / 'static/wireless.html').read_text()
+        state = dict(status='blocked', count=123, skipped=2, size='720 × 1280')
+        page = self.page
+        page.route('http://mosaic.test/status', lambda route: route.fulfill(json=state))
+        page.route('http://mosaic.test/', lambda route: route.fulfill(content_type='text/html', body=html))
+        page.goto('http://mosaic.test/')
+        page.get_by_text('Search stopped', exact=True).wait_for()
+        state['count'] += 30
+        page.wait_for_function("document.querySelector('#camera').textContent.startsWith('Camera live')")
+        self.assertEqual(page.locator('#search').inner_text().lower(), 'action needed')
+        state.update(count=160, status='revealed', research={'lines': 2})
+        page.get_by_text('Display confirmed', exact=True).wait_for()
+        self.assertIn('Findings shown 2', page.locator('#counts').inner_text())
+
+    def test_visible_results_launch_research_before_report(self):
+        html = fixture(self.pdf).replace("show('a')", "show('a[download]')")
+        self.page.set_content(html.replace('<h2>Best matches</h2>', '''
+            <h2>Best matches</h2>
+            <a href="https://example.org/story"><img width=50 height=50 src="https://example.org/photo.jpg"></a>
+            <a href="https://pimeyes.com/locked"><img width=50 height=50 src="https://example.org/locked.jpg"></a>
+            <a href="https://example.org/terms">Terms</a>
+            <h2>Similar matches</h2>
+            <a href="https://example.org/unrelated"><img width=50 height=50 src="https://example.org/other.jpg"></a>'''))
+        seen = []
+        self.run_visit.on_sources = lambda leads: seen.append((leads, self.page.evaluate('counts.report')))
+        self.search()
+        (leads, reports), = seen
+        self.assertEqual(reports, 0)
+        self.assertEqual([(l.url,l.images) for l in leads],
+                         [('https://example.org/story', ('https://example.org/photo.jpg',))])
 
     def test_lens_submits_a_link_once_and_reads_only_visible_publishers_offline(self):
         image = 'https://example.org/art.jpg'
@@ -583,6 +767,7 @@ class PlaywrightTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate('counts.file'), 0)
 
     def test_start_deadline_is_separate_from_report_deadline(self):
+        self.run_visit.frames = (self.photo.read_bytes(),)
         self.page.set_content(fixture(self.pdf).replace("document.querySelector('dialog').showModal();", ''))
         with (patch('mirror_playwright.SEARCH_START_TIMEOUT', .25),
               self.assertRaisesRegex(JobError, 'Timed out waiting for Start Search')):
@@ -590,6 +775,7 @@ class PlaywrightTests(unittest.TestCase):
         timings = self.run_visit.timings
         self.assertLess(timings['startTimedOut'] - timings['fileSelected'], 1)
         self.assertEqual(self.page.evaluate('counts'), dict(file=1, submit=0, report=0, pdf=0))
+        self.assertEqual(self.run_visit.frames, (self.photo.read_bytes(),))
 
     def test_no_match_before_report(self):
         self.page.set_content(fixture(self.pdf).replace('Best matches', 'No matches found.'))

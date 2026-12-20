@@ -170,7 +170,7 @@ class AppServer:
         self.write_lock = threading.Lock()
         self.process = subprocess.Popen(
             ['codex', 'app-server', '--stdio', '--disable', 'shell_tool', '--disable', 'multi_agent',
-             '--disable', 'memories', '-c', 'web_search="disabled"',
+             '--disable', 'multi_agent_v2', '--disable', 'memories', '-c', 'web_search="disabled"',
              '-c', 'mcp_servers.blender.enabled=false', '-c', 'mcp_servers.node_repl.enabled=false',
              '-c', 'plugins."messages@openai-bundled".enabled=false'],
             cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -251,8 +251,8 @@ class AppServer:
                     raise JobError('App server rejected ' + method)
                 return msg['result']
 
-    def _start(self, text, schema, cancel, deadline):
-        params = dict(threadId=self.thread, effort='low', outputSchema=schema,
+    def _start(self, text, schema, cancel, deadline, *, effort='low'):
+        params = dict(threadId=self.thread, effort=effort, outputSchema=schema,
                       input=[dict(type='text', text=text)])
         if self.tier:
             params['serviceTierForTurn'] = self.tier

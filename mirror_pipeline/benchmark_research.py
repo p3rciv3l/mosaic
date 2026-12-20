@@ -67,7 +67,7 @@ def sample(data, direct):
                 total = time.monotonic() - run.started
         finally:
             run.stop()
-            for pool in (research.fetch, research.luna):
+            for pool in (research.fetch, research.agents):
                 pool.shutdown(wait=True)
         return parsed * 1000, total * 1000
 

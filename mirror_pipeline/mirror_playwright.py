@@ -4,9 +4,11 @@ from base64 import b64decode
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import suppress
+import hashlib
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -17,7 +19,7 @@ from mirror_download import completed_pdf
 from mirror_queue import sha256_image
 from mirror_terminal import log
 from reveal_codex import JobError
-from reveal_sources import MAX_REPORT, domain, lens_image, public_url
+from reveal_sources import Lead, MAX_REPORT, MEDIA, domain, lens_image, public_url
 
 HOME = 'https://pimeyes.com/en'
 PROFILE = Path.home() / 'Library' / 'Application Support' / 'Mosaic' / 'Playwright'
@@ -27,6 +29,7 @@ LOGIN = re.compile(r'^log in$', re.I)
 READ_LINK = Path(__file__).with_name('read_report_link.js').read_text(encoding='utf-8')
 DEVTOOLS_PORT = Path.home() / 'Library/Application Support/Google/Chrome/DevToolsActivePort'
 PICKER_TIMEOUT = 6
+RECONNECT_TIMEOUT_MS = 15000
 SEARCH_START_TIMEOUT = 15
 REPORT_SETTLE_SECONDS = 1
 NO_RESULTS_SETTLE_SECONDS = 1
@@ -39,10 +42,10 @@ POOR_QUALITY = re.compile(
     r'the photo is too blurry or low[ \u2010-\u2015-]quality for standard search)[.!]?$', re.I)
 
 
-def connect_regular_chrome(engine):
+def connect_regular_chrome(engine, *, timeout=120000):
     """Support Chrome's remote debugging toggle as well as the normal CDP URL."""
     connect = engine.chromium.connect_over_cdp
-    options = dict(is_local=True, no_defaults=True, timeout=120000)
+    options = dict(is_local=True, no_defaults=True, timeout=timeout)
     try:
         return connect('http://127.0.0.1:9222', **options)
     except Error as exc:
@@ -141,6 +144,42 @@ def report_layout(generate):
         const onScreen = box.right > 0 && box.left < innerWidth && box.bottom > 0 && box.top < innerHeight;
         return [area, el.matches('a') ? 'link' : 'button', onScreen ? 'onscreen' : 'offscreen'].join(' ');
     })"""))
+
+
+def visible_sources(best):
+    """Read only visible publisher links in Best Matches, never internal or locked URLs."""
+    rows = best.evaluate("""heading => {
+        const root = heading.closest('section, article, [role=region], main');
+        if (!root) return [];
+        const visible = e => e && e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
+        const rows = [];
+        for (const a of root.querySelectorAll('h1,h2,h3,h4,[role=heading],a[href]')) {
+            if (!(heading.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+            if (!a.matches('a[href]')) {
+                if (visible(a)) break;
+                continue;
+            }
+            if (!visible(a) || a.closest('nav,footer,header,[aria-disabled=true]')) continue;
+            if (root.matches('main') && a.closest('section') !== heading.closest('section')) continue;
+            const card = a.closest('article, li, [data-result], [role=listitem]');
+            const image = a.querySelector('img') || card?.querySelector('img');
+            if (!visible(image) || !card && !a.contains(image)) continue;
+            if (!a.contains(image) && !/^(?:open |view |visit )?(?:source|website|page|source page)$/i
+                .test((a.innerText || a.getAttribute('aria-label') || '').trim())) continue;
+            rows.push([a.href, image.currentSrc || image.src]);
+            if (rows.length === 32) break;
+        }
+        return rows;
+    }""", timeout=500)
+    leads = {}
+    for href, src in rows:
+        page, image = public_url(href), public_url(src)
+        if not page.startswith('https://') or '?' in page or MEDIA.search(page):
+            continue
+        images = leads.setdefault(page, [])
+        if lens_image(image) and image not in images:
+            images.append(image)
+    return [Lead(url, tuple(images)) for url, images in leads.items()]
 
 
 def homepage_start(page):
@@ -318,15 +357,39 @@ def empty_report_since(page, since, now):
     return now if since is None else since
 
 
+def verified_batch(run, photo):
+    """The latest frame leads. Past frames must belong to this tracked retry."""
+    photos = run.photos
+    if (not isinstance(photos, list) or not 1 <= len(photos) <= 4 or photos[0] != photo
+            or len(set(photos)) != len(photos) or not isinstance(run.hashes, list)
+            or len(run.hashes) != len(photos)):
+        return False
+    if len(photos) > 1 and (run.consent.get('cumulative') is not True
+            or [hashlib.sha256(frame).hexdigest() for frame in run.frames] != run.hashes):
+        return False
+    return all(isinstance(p, Path) and digest == sha256_image(p)
+               for p, digest in zip(photos, run.hashes))
+
+
 def select_file(run, photo, field, chooser):
-    """Notify the local operator only after Chrome accepts this exact file."""
+    """Send one batch. Only the new frame needs an additional archive copy."""
+    paths = [str(p) for p in run.photos]
+    if len(paths) > 1 and run.retry_state.single_only:
+        log('PIMEYES', 'Using the fresh photo only after an earlier batch timeout.')
+        paths = paths[:1]
+    elif len(paths) > 1 and not (chooser.is_multiple() if chooser else field.evaluate('el => el.multiple')):
+        log('PIMEYES', 'This picker accepts only one photo. Using the current frame only.')
+        paths = paths[:1]
+    files = paths if len(paths) > 1 else paths[0]
     if chooser:
-        chooser.set_files(str(photo), timeout=3500)
+        chooser.set_files(files, timeout=3500)
     else:
-        field.set_input_files(str(photo), timeout=3500)
+        field.set_input_files(files, timeout=3500)
+    run.timings['photoCount'] = len(paths)
+    log('PIMEYES', f'Chrome accepted {len(paths)} photo(s) for one search.')
     review = getattr(run, 'on_upload', None)
     if review:
-        review(photo, run.hashes)
+        review(photo, run.hashes[:1])
 
 
 def log_notice(locator, pattern, fallback):
@@ -352,11 +415,17 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
             log('PIMEYES', f'Playwright {key} at +{elapsed:.3f} s')
 
     guard()
+    # The dashboard or Lens can cover the search tab. A background tab
+    # may suspend the site's rendering even while Chrome accepts a file.
+    if page.evaluate('document.hidden'):
+        log('PIMEYES', 'Bringing the background search tab forward for photo selection.')
+        page.bring_to_front()
+        guard()
     login, verification, error = access_prompts(page)
     check_access(login, verification, error)
     decline_cookies(page, validate)
     field = page.locator(FILE_INPUT)
-    if field.count() != 1 or run.photos != [photo] or run.hashes != [sha256_image(photo)]:
+    if field.count() != 1 or not verified_batch(run, photo):
         raise JobError('No unique upload input or frame changed.')
     if report.exists() or report.is_symlink():
         raise JobError('Report destination already exists.')
@@ -385,6 +454,8 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
     busy = page.locator('[aria-busy=true]:visible, [role=progressbar]:visible')
     last_state = None
     observe_at = repeat_at = 0
+    sources = getattr(run, 'on_sources', None)
+    check_sources_at = 0
 
     def observe(force=False):
         nonlocal last_state, observe_at, repeat_at
@@ -404,12 +475,19 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
         downloads.append(item)
         mark('downloadStarted')
 
+    def upload_response(response):
+        # Status codes only. No filenames, paths, query strings or response bodies.
+        if (not started and 'browserReady' in run.timings and response.request.method == 'POST'
+                and urlsplit(response.url).hostname == 'pimeyes.com'):
+            log('PIMEYES', f'Before Start Search · site POST returned HTTP {response.status}.')
+
     def guard_link():
         guard()
         if downloads:
             raise JobError('Unexpected download count.')
 
     page.on('download', received)
+    page.on('response', upload_response)
     try:
         guard()
         chooser = None
@@ -427,7 +505,7 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
             # Only a dialog or a separate control may submit the search.
             homepage_start(page)
             start = start.and_(page.locator(':not(main *)'))
-            if run.hashes != [sha256_image(photo)]:
+            if not verified_batch(run, photo):
                 raise JobError('Visit frame changed while opening the picker.')
             guard()
         mark('browserReady')
@@ -455,6 +533,18 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 step = save_report(downloads, run, photo, report, stop)
                 mark('pdfVerified')
                 return step
+            if started and sources and time.monotonic() >= check_sources_at:
+                check_sources_at = time.monotonic() + .25
+                if best.count() == 1 and not empty.count():
+                    try:
+                        leads = visible_sources(best)
+                    except Error:
+                        leads = []  # A re-render must not interrupt report generation.
+                    if leads:
+                        guard()
+                        sources(leads)
+                        mark('publicLinks')
+                        sources = None
             if not started:
                 dialogs = modal.count()
                 if dialogs > 1:
@@ -606,11 +696,22 @@ def run_search(page, run, photo, report, stop, *, validate=trusted, timeout=90):
                 wait_for_change(page, target, blockers, deadline if started else start_deadline)
         if not started:
             mark('startTimedOut')
+            with suppress(Error):
+                state = page.evaluate("""() => ({
+                    visible: !document.hidden,
+                    previews: document.querySelectorAll('img[src^="blob:"],img[src^="data:image/jpeg"]').length,
+                    selected: Array.from(document.querySelectorAll('input[type=file]'))
+                        .reduce((n, el) => n + el.files.length, 0)
+                })""")
+                total = control(page, r'^start search$').count()
+                log('PIMEYES', f'Visible tab {state["visible"]} · files in inputs {state["selected"]} · '
+                    f'preview images {state["previews"]} · all Start Search controls {total}.')
         if ambiguous_since is not None:
             raise JobError('Ambiguous Generate Report controls. No retry.')
         raise JobError(f'Timed out waiting for {waiting}. No retry.')
     finally:
         page.remove_listener('download', received)
+        page.remove_listener('response', upload_response)
 
 
 class PlaywrightBrowser:
@@ -806,22 +907,26 @@ class SessionBrowser:
         self._attach()
         self._home()
 
-    def _attach(self):
+    def _attach(self, *, timeout=120000):
         # Leave Chrome's normal download and display preferences alone.
         self._active()
-        browser = connect_regular_chrome(self.engine)
+        browser = connect_regular_chrome(self.engine, timeout=timeout)
         self._active()
         contexts = browser.contexts
         if len(contexts) != 1:
             raise JobError('Cannot identify a unique regular Chrome context.')
         self.context = contexts[0]
+        SessionBrowser._new_search_tab(self)
+        self.browser = browser
+
+    def _new_search_tab(self):
+        """Create an owned tab, never reuse another tab from the user's browser."""
         self.page = self.context.new_page()
         self.blank = True
         self.page.set_default_timeout(3000)
         agent = self.page.evaluate('navigator.userAgent')
         if ' Chrome/' not in agent or 'HeadlessChrome/' in agent or ' Edg/' in agent:
             raise JobError('Expected visible Google Chrome.')
-        self.browser = browser
 
     def _home(self):
         """Navigate only our blank tab. Recheck warmed controls before every upload."""
@@ -877,54 +982,107 @@ class SessionBrowser:
         with run.lock:
             authorized()
             if (not run.scratch or 'browserReady' in run.timings
-                    or not isinstance(run.photos, list) or len(run.photos) != 1
-                    or not isinstance(run.hashes, list) or len(run.hashes) != 1
+                    or not isinstance(run.photos, list) or not run.photos
                     or report.exists() or report.is_symlink()):
                 raise JobError('Expected one fresh frame and report destination.')
-            photo, digest = run.photos[0], run.hashes[0]
+            photo = run.photos[0]
             try:
-                if (not isinstance(photo, Path) or photo.suffix.lower() not in ('.jpg', '.jpeg', '.png')
-                        or photo.parent != Path(run.scratch.name).resolve()
-                        or os.path.lexists(photo.parent / 'report.part')
-                        or digest != sha256_image(photo)):
+                if (not all(isinstance(p, Path) and p.parent == Path(run.scratch.name).resolve()
+                            for p in run.photos) or os.path.lexists(photo.parent / 'report.part')
+                        or not verified_batch(run, photo)):
                     raise JobError('Visit frame changed.')
+                photos, hashes = list(run.photos), list(run.hashes)
             except (ValueError, OSError):
                 raise JobError('Cannot verify visit frame.') from None
+
+            # Keep the picker capability across visitors, never the outcome.
+            # Only verified handoffs with inherited frames are retakes.
+            previous = getattr(self, 'retry_state', None)
+            if previous:
+                run.retry_state.single_only = previous.single_only
+                run.retry_state.checked = len(photos) > 1 and previous.checked
+            self.retry_state = run.retry_state
 
         def validate(page):
             trusted(page)
             with run.lock:
                 authorized()
-                if run.photos != [photo] or run.hashes != [digest]:
+                if (run.photos != photos or run.hashes != hashes or
+                        (len(photos) > 1 and run.consent.get('cumulative') is not True)):
                     raise JobError('Visit frame changed.')
                 if 'browserReady' not in run.timings and page.url.rstrip('/') != HOME:
                     raise JobError('Unexpected page before upload.')
 
-        # Only an unused, authorized visit can restore a dropped connection.
-        # Never recover by resubmitting a photo or adopting an existing tab.
-        if self.browser is None:
-            raise JobError('Chrome reconnection failed. Restart Mosaic when ready.')
-        try:
+        def perform():
             self._home()
-        except (Error, JobError):
-            # Playwright can first notice the disconnect while loading home.
-            if self.browser.is_connected():
+            validate(self.page)
+            build = getattr(run, 'search_build', None)
+            search = build.run_search if build else run_search
+            try:
+                return search(self.page, run, photo, report, run.cancel, validate=validate)
+            finally:
+                self._clear_tab()
+
+        # A closed tab can leave the actual browser connection healthy. Playwright
+        # may deliver the close event only on the first command after a long idle.
+        replace_tab = False
+        if self.browser is not None:
+            try:
+                return perform()
+            except (Error, JobError) as exc:
+                with run.lock:
+                    authorized()
+                    # browserReady is set BEFORE the first set_files call. Past
+                    # that boundary the handoff could already have succeeded.
+                    if 'browserReady' in run.timings:
+                        raise
+                if not self.browser.is_connected():
+                    if isinstance(exc, Error) and type(exc).__name__ != 'TargetClosedError':
+                        raise
+                    self.browser = self.context = self.page = None
+                elif (self.browser.contexts == [self.context] and
+                      (self.page.is_closed() or type(exc).__name__ == 'TargetClosedError')):
+                    replace_tab = True
+                else:
+                    raise
+        if replace_tab:
+            log('CHROME', 'Search tab closed before upload. Opening a fresh tab on this connection.')
+        else:
+            if getattr(self, 'reconnect_denied', False):
+                raise JobError('Chrome reconnection refused. Restart Mosaic when ready.')
+            with run.lock:
+                authorized()
+                run.timings['chromeReconnect'] = run.elapsed()
+            log('CHROME', 'Connection dropped. Click Allow in Chrome within 15 s if prompted.')
+            try:
+                # Use this visit's checked implementation even on a pre-update session.
+                SessionBrowser._attach(self, timeout=RECONNECT_TIMEOUT_MS)
+            except PlaywrightTimeout:
+                with run.lock:
+                    authorized()
+                    # The receiver already has a bounded fresh-photo retry for
+                    # an unavailable picker. No file has been handed to Chrome.
+                    run.timings['pickerTimedOut'] = run.elapsed()
+                raise JobError('Chrome reconnect timed out before upload. Check Allow on the Mac.') from None
+            except (Error, JobError):
+                self.reconnect_denied = True
                 raise
+            log('CHROME', 'Reconnected. Checking PimEyes in a fresh tab.')
             with run.lock:
                 authorized()
-            self.browser = self.context = self.page = None
-            log('CHROME', 'Connection dropped. Reconnecting once. Click Allow in Chrome if prompted.')
-            self._attach()
-            with run.lock:
-                authorized()
-            self._home()
-        validate(self.page)
+                run.retry_state.single_only = False
         try:
-            return run_search(self.page, run, photo, report, run.cancel, validate=validate)
-        finally:
-            # Clear the previous results even on cancellation. Never navigate a
-            # repurposed tab or try the same visit again after a failure.
-            self._clear_tab()
+            if replace_tab:
+                SessionBrowser._new_search_tab(self)
+            return perform()
+        except (Error, JobError) as exc:
+            with run.lock:
+                if ('browserReady' not in run.timings and
+                        (type(exc).__name__ == 'TargetClosedError' or self.page.is_closed())):
+                    authorized()
+                    run.timings['pickerTimedOut'] = run.elapsed()
+                    raise JobError('The replacement tab closed before upload.') from None
+            raise
 
     def image_sources(self, run, image):
         """Queue exactly one Google lookup on the existing Playwright thread."""
@@ -932,7 +1090,8 @@ class SessionBrowser:
             self._active()
             with run.lock:
                 check_visit(run, self.stop)
-                if (run.demo or not run.pdf_hash or 'pdfVerified' not in run.timings
+                if (run.demo or (run.research and run.research.closed.is_set())
+                        or not run.pdf_hash or 'pdfVerified' not in run.timings
                         or run.lens_image != image or not lens_image(image)
                         or not all(run.consent.get(k) is True for k in
                                    ('search', 'publicReveal', 'chrome', 'googleLens'))):
@@ -946,7 +1105,8 @@ class SessionBrowser:
             if self.lens_paused:
                 return []
             self.lens_used.add(run.id)
-            task = self.pool.submit(self._image_sources, image, guard)
+            build = getattr(run, 'search_build', None)
+            task = self.pool.submit(self._image_sources, image, guard, build.search_lens if build else search_lens)
         try:
             return self._wait(task)
         except JobError:
@@ -958,7 +1118,7 @@ class SessionBrowser:
             log('LENS', 'Google unavailable. Lens paused for this session. Continuing with report pages.')
             return []
 
-    def _image_sources(self, image, guard):
+    def _image_sources(self, image, guard, search):
         guard()
         if not self.browser or not self.browser.is_connected() or self.browser.contexts != [self.context]:
             raise JobError('Chrome session changed.')
@@ -968,7 +1128,7 @@ class SessionBrowser:
             page.set_default_timeout(1800)
             if page.url != 'about:blank':
                 raise JobError('Expected a fresh Google Images tab.')
-            urls = search_lens(page, image, guard)
+            urls = search(page, image, guard)
             completed = True
             return urls
         finally:
@@ -1006,6 +1166,34 @@ class SessionBrowser:
             self.stop.set()
             self.pool.submit(self._disconnect)
         self.pool.shutdown(wait=True)
+
+
+def install_search_dispatch(session_type):
+    """Bridge receivers whose original _search failed before reaching run_search.
+
+    Route only jobs explicitly pinned to an updated build. Preparation of an
+    update, rejection and rollback leave the original path available. Keep the
+    same Chrome thread, consent checks and already-used visit IDs.
+    """
+    original = session_type._search
+    if getattr(original, 'dispatches_build', False):
+        return
+
+    def dispatch(session, run, visit_id):
+        build = getattr(run, 'search_build', None)
+        search = getattr(getattr(build, 'run_search', None), 'session_search', original)
+        return search(session, run, visit_id)
+
+    dispatch.dispatches_build = True
+    session_type._search = dispatch
+
+
+# An isolated update module is distinct from the one owning the Chrome thread.
+# The receiver passes the per-visit implementation through build.run_search.
+run_search.session_search = SessionBrowser._search
+_resident = getattr(sys.modules.get(__name__), 'SessionBrowser', None)
+if _resident is not None and _resident is not SessionBrowser:
+    install_search_dispatch(_resident)
 
 
 if __name__ == '__main__':

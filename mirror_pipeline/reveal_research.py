@@ -1,7 +1,8 @@
-"""A single visit's private evidence, fast name path and parallel Luna workers."""
+"""A single visit's private evidence, fast name path and parallel research workers."""
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 import hashlib
 import re
@@ -11,7 +12,9 @@ import time
 import unicodedata
 
 import reveal_codex as codex
-from reveal_sources import Lead, MEDIA, domain, fetch_page, lens_image, public_url, source_failure, space
+from mirror_agents import ASTRA, SLOTS, STANDARD, ULTRA
+from mirror_terminal import log
+from reveal_sources import Lead, MEDIA, PublisherError, domain, fetch_page, lens_image, public_url, source_failure, space
 
 SOURCE_SECTIONS = ('Photo galleries and captions', 'Newsroom articles', 'Event recaps',
                    'Individual profiles', 'Project showcases', 'Organization features',
@@ -26,7 +29,45 @@ TOPICS = ('Projects and prototypes on the linked portfolio',
           'Exhibitions, performances and production credits',
           'Competitions, prizes and publicly documented achievements',
           'Credited collaborations and individual contributions to group projects')
-MAX_AGENTS = 8
+# Before there is a supported name, each specialist explores one distinct
+# publisher section. After attribution, the same slots take on research topics.
+ASTRA_SECTIONS = SOURCE_SECTIONS + (
+    'Festival screening guides and filmmaker introductions',
+    'Conference speaker directories and session portraits',
+    'Award announcements and recipient profiles',
+    'Published interviews and Q&A introductions',
+    'Artist residency showcases and public demonstrations',
+    'Production credits and behind-the-scenes stills',
+    'Official exhibition catalogs and artist statements',
+    'Studio case studies and design credits',
+    'Published workshop programs and instructor credits',
+    'Launch announcements and creator spotlights',
+    'Performing arts playbills and cast biographies',
+    'Public collection records and maker biographies',
+)
+ASTRA_TOPICS = (
+    'Portfolio projects — verify a titled work and what the creator made',
+    'Software releases — check original release notes for a credited contribution',
+    'Writing — verify a byline and subject of an original essay or book',
+    'Conference talks — verify a session title and speaker role in the program',
+    'Interviews — find a first-person account of a creative decision',
+    'Exhibitions — check venue catalogs for a specific work shown',
+    'Awards — distinguish winning from a nomination or shortlist in official results',
+    'Collaborations — isolate the individual contribution in a group project',
+    'Film — verify an exact crew role in a screening program or film credits',
+    'Live performance — distinguish performing, directing and production in playbills',
+    'Sound — verify recording, composition or sound design credits in liner notes',
+    'Visual design — check an original commission for specific design deliverables',
+    'Teaching — verify instruction in published workshops or tutorials',
+    'Research — check authorship and a concrete contribution in published proceedings',
+    'Collections — verify an accession or acquisition in a public museum record',
+    'Fabrication — find documented materials and techniques in a build log',
+    'Interactive systems — check a technical demo for how the audience participates',
+    'Residencies — verify a public output documented by a host institution',
+    'Public installations — verify a specific commissioned site work in a public art archive',
+    'Project history — trace a documented prototype change across published versions',
+)
+SPECIALTIES = {topic.split(' — ', 1)[0]: topic for topic in ASTRA_TOPICS}
 PROFILE_PATH = re.compile(r'/(people|profiles?|members?|authors?|artists?|bio|staff|faculty|team|students?)/', re.I)
 BAD_DISPLAY = re.compile(
     r'(?i)(?:https?[:/]|www\.|@|[\w-]+\.[a-z]{2,}\b|\[\d+\]|[<>]|'
@@ -68,7 +109,13 @@ def subject_caption(caption, norm):
     before, _, after = text.partition(norm)
     return not (re.search(r'\b(?:by|photographer|photography|photo credit|courtesy of|copyright|author)\s*$',
                           before) or re.match(r'^\s+(?:photographer|author)\b', after)
-                or '©' in caption)
+                or '©' in caption or re.search(r'\b(?:and|with|from left|left to right)\b|[&;]', caption, re.I))
+
+
+def subject_support(page, norm):
+    if page.portraits:
+        return any(subject_caption(c, norm) for c in page.portraits)
+    return any(key(h) == norm for h in (*page.headings, *page.person_names))
 
 
 class ShownFacts:
@@ -88,7 +135,7 @@ class ShownFacts:
         return self.digest(unicodedata.normalize('NFC', space(name)).casefold())
 
     def save(self, run):
-        if (self.saved is None or not run.name or not run.anchors or run.demo
+        if (self.saved is None or not run.name or not run.anchors or run.demo or run.frozen
                 or run.cancel.is_set() or run.consent.get('publicReveal') is not True):
             return
         rows = []
@@ -141,12 +188,20 @@ class ShownFacts:
             self.recent.append((self.sources(name, urls), frozenset(facts)))
 
 
+@dataclass
+class RetryState:
+    """Only these flags survive into another attempt of the same tracked visit."""
+    checked: bool = False
+    single_only: bool = False
+
+
 class Visit:
     def __init__(self, *, capture_id=None, demo=False, history=None, visit_id=None, steady_at=None):
         self.id = visit_id or secrets.token_hex(12)
         self.created = time.time()
         self.started = time.monotonic() if steady_at is None else steady_at
         self.capture_id, self.demo = capture_id, demo
+        self.agent_mode = STANDARD
         self.hidden = False
         self.lock = threading.RLock()
         self.cancel = threading.Event()
@@ -156,6 +211,13 @@ class Visit:
         self.phase, self.note = 'intake', ''
         self.approvals = []
         self.photos, self.hashes, self.selected = [], [], []
+        self.frames = ()  # Freshest first. Only a tracked retake inherits these bytes.
+        self.retry_state = RetryState()
+        self.hint = ''
+        self.confirmed = False
+        self.rejected = set()
+        self.frozen = None
+        self.report_pending = False
         self.consent = {}
         self.history = history
         self.previous, self.delivered = set(), set()
@@ -163,7 +225,7 @@ class Visit:
         self.lens_image = None
         self.source_retries, self.source_issue = 0, ''
         self.name, self.names, self.facts = '', {}, []
-        self.review_required = False
+        self.review_enabled = False
         self.review_credit = None
         self.timings, self.tasks = {}, {}
         self.painted_ms = None
@@ -186,7 +248,31 @@ class Visit:
         with self.lock:
             if not self.cancel.is_set() and (phase, note) != (self.phase, self.note):
                 self.phase, self.note = phase, note
+                if phase in ('retrying', 'exhausted') and note == 'start_timeout' and self.timings.get('photoCount', 0) > 1:
+                    self.retry_state.single_only = True
+                    log('PIMEYES', 'Batch did not start. Using one fresh photo per try on this Chrome connection.')
+                if phase == 'retrying':
+                    if note in ('no_match', 'unresolved') and not self.technical_failure(note):
+                        self.retry_state.checked = True
+                    if self.retry_state.single_only:
+                        self.frames = self.frames[:1]
+                elif phase == 'exhausted' and self.technical_failure(note):
+                    if self.retry_state.checked:
+                        log('STAGE', 'Showing the earlier completed search outcome after a final timeout or error.')
+                    else:
+                        log('STAGE', f'No visitor message. Technical failure on the final attempt ({note}).')
                 self.notify()
+
+    def technical_failure(self, reason):
+        if reason in ('picker_timeout', 'start_timeout'):
+            return True
+        if reason != 'unresolved':
+            return False
+        if self.source_issue and 'firstSource' not in self.timings:
+            return True
+        # A failed reader must not override another reader's completed check.
+        return (any(k in self.timings for k in ('firstNameRead', 'firstWorkRead'))
+                and not any(k in self.timings for k in ('firstNameResponse', 'firstWorkResponse')))
 
     def stop(self):
         with self.lock:
@@ -201,10 +287,15 @@ class Visit:
                 self.scratch.cleanup()
                 self.scratch = None
             if self.history:
-                self.history.remember(self.name, self.anchors, self.delivered)
+                if not self.frozen:
+                    self.history.remember(self.name, self.anchors, self.delivered)
                 self.previous.clear()
                 self.delivered.clear()
             self.name = ''
+            self.frames = ()
+            self.hint = ''
+            self.rejected.clear()
+            self.frozen = None
             self.review_credit = None
             self.consent = {}  # Drop the reference even for a read-only participant grant.
             for collection in (self.pages, self.anchors, self.facts, self.names, self.approvals,
@@ -243,7 +334,12 @@ class Visit:
             if self.hidden:
                 return {'visit': self.id, 'phase': 'hidden'}
             if not self.name:
+                # A final technical error cannot erase a completed search.
+                if self.phase == 'exhausted' and not self.retry_state.checked and self.technical_failure(self.note):
+                    return {'visit': self.id, 'phase': 'blocked'}
                 return {'visit': self.id, 'phase': self.phase}
+            if self.frozen:
+                return dict(self.frozen)
             visible = self.display_rows()
             view = {'visit': self.id, 'name': self.name, 'facts': [f['text'] for f in visible]}
             if visible and visible[0].get('restored'):
@@ -282,7 +378,7 @@ class Visit:
             self.timings.setdefault('firstFactPainted', now)
 
     def identify(self, name, evidence, page):
-        """Collect verified candidates. Reviewed visits wait for independent approval."""
+        """Show a supported candidate immediately. The reviewer may correct it later."""
         name = space(name)
         norm = key(name)
         if (not isinstance(evidence, dict) or not isinstance(evidence.get('quote'), str) or
@@ -299,6 +395,11 @@ class Visit:
         proof = check_evidence(evidence, page, evidence.get('task'))
         if not proof:
             return
+        if self.review_enabled and not subject_support(page, norm):
+            # Two syndicated copies of a byline still identify only the writer.
+            if page.portraits or re.search(r'\b(?:by|photography|photographer|author|credit|courtesy of)\s+'
+                    + re.escape(norm) + r'\b', key(page.text)):
+                return
         with self.lock:
             if self.cancel.is_set():
                 return
@@ -310,15 +411,13 @@ class Visit:
                 item['publishers'].add(domain(page.url))
             item['direct'] |= direct
             item['profile'] |= profile
-            if self.review_required:
+            if self.review_enabled:
                 self.apply_review()
-                self.notify()
-                return
             current = key(self.name)
             if current and current != norm:
                 self.timings.setdefault('conflictingCandidate', round(time.monotonic() - self.started, 4))
             # Only this candidate's rank can increase. Ties keep the current display stable.
-            if not current or candidate_rank(item) > candidate_rank(self.names[current]):
+            if not self.review_enabled and (not current or candidate_rank(item) > candidate_rank(self.names[current])):
                 return self.choose(norm)
             if current == norm and page.url not in self.anchors:
                 self.anchors[page.url] = page
@@ -327,35 +426,41 @@ class Visit:
             self.notify()
 
     def apply_review(self):
-        """Join independent reads in either order. Only local evidence can unlock a name."""
-        if not self.review_credit or self.name or self.cancel.is_set() or self.consent.get('publicReveal') is not True:
+        """Apply only positive evidence. No verdict can blank the screen."""
+        if self.confirmed or self.cancel.is_set() or self.consent.get('publicReveal') is not True:
             return
-        norm, url = self.review_credit
-        entry = self.names.get(norm)
-        if not entry or not any(e['source'] == url for e in entry['evidence']):
+        current = key(self.name)
+        options = {}
+        for norm, item in self.names.items():
+            if norm in self.rejected:
+                continue
+            credits = {e['source'] for e in item['evidence']}
+            supported = any(subject_support(self.pages[url], norm) for url in credits)
+            # A verified subject passage can start the display and discovery
+            # immediately. Require extra support only to replace a visible name.
+            if current and norm != current and not supported and len(item['publishers']) < 2:
+                continue
+            reviewed = bool(self.review_credit and self.review_credit[0] == norm
+                            and self.review_credit[1] in credits)
+            options[norm] = reviewed and supported, supported, candidate_rank(item), norm == current
+        if not options:
             return
-        page = self.pages[url]
-        caption = any(subject_caption(c, norm) for c in page.portraits)
-        profile = any(key(h) == norm for h in (*page.headings, *page.person_names))
-        if not (caption or profile or len(entry['publishers']) >= 2):
-            return
-        if any(other != norm and (candidate['direct'] or candidate['profile'])
-               and candidate_rank(candidate) >= candidate_rank(entry)
-               for other, candidate in self.names.items()):
-            return
-        self.timings['astraApproved'] = round(time.monotonic() - self.started, 4)
-        self.choose(norm)
+        winner = max(options, key=options.get)
+        if options[winner][0]:
+            self.timings.setdefault('astraApproved', round(time.monotonic() - self.started, 4))
+        if current != winner:
+            self.choose(winner, correction=bool(current))
 
-    def choose(self, norm):
+    def choose(self, norm, *, correction=False):
         with self.lock:
             if norm not in self.names or self.cancel.is_set():
                 raise ValueError('Name unavailable.')
             entry = self.names[norm]
             now = round(time.monotonic() - self.started, 4)
             if self.name:
-                if candidate_rank(entry) <= candidate_rank(self.names[key(self.name)]):
+                if not correction and candidate_rank(entry) <= candidate_rank(self.names[key(self.name)]):
                     raise ValueError('Candidate has no stronger source support.')
-                if self.history:
+                if self.history and not self.frozen:
                     self.history.remember(self.name, self.anchors, self.delivered)
                 self.previous.clear()
                 self.delivered.clear()
@@ -363,8 +468,12 @@ class Visit:
                 self.revision += 1
                 self.timings['nameUpdated'] = now
                 self.timings.pop('nameUpdatedPainted', None)
+            self.frozen = None
+            self.frames = ()
             self.name = entry['name']
             self.timings.setdefault('name', now)
+            if self.review_enabled:
+                log('DISPLAY', f'{"Correction" if correction else "Name"} ready at +{now:.2f} s. Waiting for display confirmation.')
             self.anchors = {e['source']: self.pages[e['source']] for e in entry['evidence']}
             if self.history:
                 self.previous = self.history.previous(self.name, self.anchors)
@@ -445,7 +554,11 @@ class Research:
                  review_model=None, image_search=None):
         self.run, self.model = run, model
         self.review_model = review_model
-        self.review_started = False
+        self.review_passes = 0
+        self.review_pages = set()
+        self.scouting = False
+        self.leads = {}
+        self.done = False
         self.image_search = image_search
         self.on_unresolved = on_unresolved
         self.continuous = continuous
@@ -459,9 +572,15 @@ class Research:
         self.idle_delay = self.QUIET_SECONDS
         self.idle_index = 0
         self.idle_blocked = False
-        workers = min(workers, MAX_AGENTS)
+        self.specialists = model == ULTRA
+        self.assigned = {}
+        self.inboxes = {}
+        self.handoffs = 0
+        self.verifying = {}
+        self.workers = workers = min(workers, SLOTS[ASTRA if self.specialists else STANDARD])
         self.fetch = ThreadPoolExecutor(max_workers=min(workers * 2, 16), thread_name_prefix='pages')
-        self.luna = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='luna')
+        self.agents = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='research')
+        self.urgent = deque()
         self.pending = deque()
         self.active_agents = self.peak_agents = 0
         self.active_discovery = self.peak_discovery = 0
@@ -471,6 +590,18 @@ class Research:
         self.scout_tokens = [threading.Event() for _ in range(workers)]
         self.source_urls = set()
 
+    def reset_discovery(self):
+        """Drop every pending handoff before changing the subject or ending a visit."""
+        self.discovery_cancel.set()
+        self.cancel_idle()
+        self.assigned.clear()
+        self.inboxes.clear()
+        self.handoffs = 0
+        self.verifying.clear()
+        self.batch = None
+        self.explored.clear()
+        self.recent.clear()
+
     def close(self):
         with self.run.lock:
             if self.closed.is_set():
@@ -479,19 +610,17 @@ class Research:
             for token in self.scout_tokens:
                 token.set()
             self.source_urls.clear()
-            self.discovery_cancel.set()
-            self.cancel_idle()
+            self.leads.clear()
+            self.reset_discovery()
+            self.urgent.clear()
             self.pending.clear()
-            self.batch = None
-            self.explored.clear()
-            self.recent.clear()
             for task, item in list(self.run.tasks.items()):
                 if item['status'] == 'queued':
                     item.update(status='cancelled', finished=round(time.monotonic() - self.run.started, 4))
                     self.retain_finished(task)
                     self.jobs -= 1
             self.run.notify()
-        for pool in (self.fetch, self.luna):
+        for pool in (self.fetch, self.agents):
             pool.shutdown(wait=False, cancel_futures=True)
 
     def cancel_idle(self):
@@ -507,7 +636,7 @@ class Research:
 
     def schedule_idle(self):
         """One low-priority search after a quiet interval, never a polling loop."""
-        if (self.idle_blocked or self.timer is not None or len(self.explored) >= self.MAX_LEADS
+        if (self.run.frozen or self.idle_blocked or self.timer is not None or len(self.explored) >= self.MAX_LEADS
                 or self.idle_index >= self.MAX_LEADS):
             return
         self.timer = threading.Timer(self.idle_delay, self.probe, args=(self.number,))
@@ -531,7 +660,7 @@ class Research:
             self.submit('discovery', topic, self.discover, run.name, topic, list(self.recent),
                         follow_up=True)
 
-    def submit(self, kind, label, function, *args, follow_up=False, token=None):
+    def submit(self, kind, label, function, *args, follow_up=False, token=None, role=None):
         run = self.run
         with run.lock:
             if run.cancel.is_set() or self.closed.is_set():
@@ -544,33 +673,44 @@ class Research:
                                    queued=round(time.monotonic() - run.started, 4))
             if kind in ('discovery', 'verify', 'parallel'):
                 run.tasks[task]['revision'] = run.revision
-            run.phase = 'research'
-            if kind in ('source', 'verify', 'astra', 'lens'):
-                self.fetch.submit(self.worker, task, function, args)
+                token = self.discovery_cancel
+            if role:
+                self.assigned[role] = task
+                run.tasks[task]['role'] = role
+            if not run.report_pending:
+                run.phase = 'research'
+            if kind in ('source', 'verify') or (not self.specialists and kind in ('astra', 'lens')):
+                self.fetch.submit(self.worker, task, function, args, token)
             else:
                 # Pick work when the slot opens. Discovery can start immediately
                 # ahead of queued extractions without exceeding the shared cap.
-                enqueue = self.pending.append if kind == 'full' or follow_up else self.pending.appendleft
+                if self.specialists and kind in ('name', 'astra', 'lens'):
+                    enqueue = self.urgent.append
+                    if kind == 'lens':
+                        self.scout_tokens[-1].set()
+                else:
+                    enqueue = self.pending.append if kind == 'full' or follow_up else self.pending.appendleft
                 enqueue((task, function, args, token))
-                self.luna.submit(self.next_agent)
+                self.agents.submit(self.next_agent)
 
     def next_agent(self):
         with self.run.lock:
-            if self.run.cancel.is_set() or not self.pending:
+            if self.run.cancel.is_set() or not (self.urgent or self.pending):
                 return
-            job = self.pending.popleft()
-        self.worker(*job)
+            job = (self.urgent or self.pending).popleft()
+        self.worker(*job, agent_slot=True)
 
-    def worker(self, task, function, args, token=None):
+    def worker(self, task, function, args, token=None, *, agent_slot=False):
         run = self.run
         with run.lock:
             if run.cancel.is_set() or self.closed.is_set():
                 return
             kind = run.tasks[task]['kind']
+            role = run.tasks[task].get('role')
             revision = run.tasks[task].get('revision')
-            cancel = token or (self.discovery_cancel if revision is not None else self.closed)
+            cancel = token or self.closed
             current = revision is None or revision == run.revision
-            agent = current and kind in ('scout', 'name', 'full', 'discovery', 'parallel') and not cancel.is_set()
+            agent = agent_slot and current and not cancel.is_set()
             started = round(time.monotonic() - run.started, 4)
             run.tasks[task].update(status='running', started=started)
             if agent:
@@ -582,12 +722,12 @@ class Research:
                 run.timings.setdefault('firstDiscovery', started)
                 self.active_discovery += 1
                 self.peak_discovery = max(self.peak_discovery, self.active_discovery)
-                if self.active_discovery == MAX_AGENTS:
+                if self.active_discovery == 8:
                     run.timings.setdefault('eightDiscoveryActive', started)
         status = 'cancelled'
         try:
             if current and not run.cancel.is_set() and not cancel.is_set():
-                if kind == 'name' and run.name:
+                if kind == 'name' and run.name and not run.frozen:
                     status = 'skipped'
                 else:
                     function(task, *args, cancel=cancel)
@@ -611,31 +751,57 @@ class Research:
                     run.tasks[task].update(status=status, finished=finished)
                     self.retain_finished(task)
                 self.jobs -= 1
-                if run.review_required and not self.review_started and run.names and not run.cancel.is_set():
-                    # Include slower publisher reads before choosing. Discovery and
-                    # cached facts remain locked while the reviewer is running.
-                    if not any(t['kind'] in ('source', 'lens') and t['status'] in ('queued', 'running')
-                               for t in run.tasks.values()):
-                        self.review_started = True
-                        self.submit('astra', 'Check attribution', self.review)
+                if role and self.assigned.get(role) == task:
+                    del self.assigned[role]
+                    if role in self.inboxes and not cancel.is_set():
+                        self.schedule_handoff(role)
+                if kind in ('source', 'astra', 'lens'):
+                    self.maybe_review()
                 if kind == 'discovery' and revision == run.revision and status not in ('done', 'cancelled'):
                     # A model, account or network error is not a signal to spend
                     # more requests. Only fresh evidence re-enables idle probes.
                     self.idle_blocked = True
-                if not self.jobs and not run.cancel.is_set() and not self.closed.is_set():
-                    if self.continuous and run.name:
-                        self.schedule_idle()
-                    else:
-                        self.complete(finished)
+                self.settle(finished)
                 run.notify()
+
+    def settle(self, finished):
+        """A pending PDF can add sources. Background reviewers never hold up retries."""
+        run = self.run
+        if run.report_pending or run.cancel.is_set() or self.closed.is_set() or self.done:
+            return
+        if not run.name and self.on_unresolved and not any(
+                t['status'] in ('running', 'queued') and t['kind'] not in ('astra', 'lens')
+                for t in run.tasks.values()):
+            self.complete(finished)
+            self.close()
+        elif not self.jobs:
+            if self.continuous and run.name:
+                self.schedule_idle()
+            else:
+                self.complete(finished)
+
+    def maybe_review(self):
+        # Start on the first publisher read. Coalesce later sources into at
+        # most one more pass, with only one active reviewer at a time.
+        run = self.run
+        if (not run.review_enabled or self.review_passes >= 2 or run.confirmed or self.done
+                or self.closed.is_set() or run.cancel.is_set() or not any(
+                    (url, tuple(page.portraits)) not in self.review_pages for url, page in run.pages.items())):
+            return
+        if self.review_passes and any(t['kind'] in ('source', 'astra', 'lens')
+                and t['status'] in ('running', 'queued') for t in run.tasks.values()):
+            return
+        self.review_passes += 1
+        self.submit('astra', 'Check attribution', self.review)
 
     def review(self, task, *, cancel):
         run = self.run
         with run.lock:
             if cancel.is_set() or run.cancel.is_set() or run.consent.get('publicReveal') is not True:
                 return
-            run.timings['astraStarted'] = round(time.monotonic() - run.started, 4)
+            run.timings.setdefault('astraStarted', round(time.monotonic() - run.started, 4))
             pages = dict(run.pages)
+            self.review_pages.update((url, tuple(page.portraits)) for url, page in pages.items())
             quotes = {}
             for item in run.names.values():
                 for proof in item['evidence']:
@@ -652,24 +818,29 @@ class Research:
             norm = key(space(verdict.get('name')))
             url = public_url(verdict.get('source'))
             if (not norm or url not in {record['url'] for record in records}
+                    or run.pages.get(url) != pages[url] or not subject_support(pages[url], norm)
                     or not check_evidence(verdict, pages[url], task)
                     or f' {norm} ' not in f" {key(space(verdict['quote']))} "):
+                run.timings['astraUnresolved'] = run.timings['astraReviewed']
                 return
             run.review_credit = (norm, url)
-            run.apply_review()
+            run.identify(verdict['name'], dict(verdict, task=task), pages[url])
 
     def complete(self, finished):
         # Under the visit lock. Only the last job can request another capture.
         run = self.run
         run.timings['researchComplete'] = finished
-        if self.review_started and not run.name and 'astraFailed' not in run.timings:
-            run.timings['astraUnresolved'] = finished
+        self.done = True
         if self.on_unresolved and not run.name:
+            completed = sum(t['kind'] in ('name', 'full') and t['status'] == 'done' for t in run.tasks.values())
+            log('RESEARCH', f'No supported name · pages read {len(run.pages)} · reader jobs completed {completed} · '
+                f'pages with report image {sum(p.matched_image for p in run.pages.values())} · '
+                f'pages with image credits {sum(bool(p.portraits) for p in run.pages.values())}.')
             self.on_unresolved(run, 'unresolved')
         else:
             run.status('complete')
 
-    def begin(self, leads):
+    def begin(self, leads, *, early=False):
         # Let likely local credits and independent publishers start first.
         # Ordering affects scheduling only. Every lead still gets checked.
         leads = list(leads)
@@ -683,27 +854,35 @@ class Research:
                 self.close()
                 return
             self.run.research = self
-            self.run.review_required = bool(self.review_model and not self.run.demo)
-            if not first:
-                self.complete(round(time.monotonic() - self.run.started, 4))
-                return
+            self.run.review_enabled = bool(self.review_model and not self.run.demo)
+            self.run.report_pending = early
             ordered = first + rest
             pairs = [lead for _, lead in ordered if lead.images]
             if (pairs and self.continuous and not self.run.demo
                     and self.run.consent.get('publicReveal') is True):
-                self.source_urls.update(lead.url for _, lead in ordered)
-                # Start on the PDF itself. No local HTTP response or name is required.
-                for i, token in enumerate(self.scout_tokens):
-                    self.submit('scout', SOURCE_SECTIONS[i], self.scout, pairs[i % len(pairs)],
-                                SOURCE_SECTIONS[i], token=token)
-                if (self.image_search and self.run.review_required
+                if not self.scouting:
+                    self.scouting = True
+                    sections = ASTRA_SECTIONS if self.specialists else SOURCE_SECTIONS
+                    for i, token in enumerate(self.scout_tokens):
+                        self.submit('scout', sections[i], self.scout, pairs[i % len(pairs)],
+                                    sections[i], token=token)
+                # Only the verified report may authorize a public image for Google.
+                if (not early and not self.run.lens_image and self.image_search and self.run.review_enabled
                         and self.run.consent.get('googleLens') is True):
                     image = next((img for lead in leads for img in lead.images if lens_image(img)), None)
                     if image:
                         self.run.lens_image = image
                         self.submit('lens', 'Google Lens · public report image', self.lens, image)
             for publisher, lead in ordered:
+                prior = self.leads.get(lead.url)
+                if prior and set(lead.images) <= set(prior.images):
+                    continue
+                self.leads[lead.url] = lead
+                self.source_urls.add(lead.url)
                 self.submit('source', 'Read ' + publisher, self.source, lead)
+            if not early:
+                self.run.phase = 'research'
+                self.settle(round(time.monotonic() - self.run.started, 4))
             self.run.notify()
 
     def lens(self, task, image, *, cancel):
@@ -734,10 +913,11 @@ class Research:
             run.tasks[task]['returned'] = added
 
     def scout(self, task, lead, section, *, cancel):
-        urls = codex.find_sources(lead.url, section, cancel, self.model)
+        hint = self.run.hint
+        urls = codex.find_sources(lead.url, section, cancel, self.model, **({'hint': hint} if hint else {}))
         publisher = domain(lead.url)
         with self.run.lock:
-            if cancel.is_set() or self.run.name or self.closed.is_set():
+            if cancel.is_set() or (self.run.name and not self.run.frozen) or self.closed.is_set():
                 return
             for raw in urls[:2]:
                 url = public_url(raw)
@@ -762,7 +942,8 @@ class Research:
                 with run.lock:
                     if cancel.is_set() or run.cancel.is_set():
                         return None
-                    run.source_issue = reason or 'unavailable or rejected page'
+                    run.source_issue = reason or (str(exc) if isinstance(exc, PublisherError)
+                                                  else 'unavailable or rejected page')
                     if retry:
                         run.source_retries += 1
                     run.notify()
@@ -772,7 +953,7 @@ class Research:
     def source(self, task, lead, alternate_publisher=None, *, cancel):
         run = self.run
         if alternate_publisher:
-            if run.name:
+            if run.name and not run.review_enabled:
                 return
             page = fetch_page(lead, cancel)
             if domain(page.url) != alternate_publisher or not page.matched_image:
@@ -784,15 +965,17 @@ class Research:
         if not page.text and not page.matched_image:
             raise ValueError('Empty source')
         with run.lock:
-            if run.cancel.is_set() or cancel.is_set():
+            if run.cancel.is_set() or cancel.is_set() or self.leads.get(lead.url, lead) != lead:
                 return
             run.timings.setdefault('firstSource', round(time.monotonic() - run.started, 4))
-            if not page.text or (alternate_publisher and (run.name or not page.portraits)):
+            if not page.text or (alternate_publisher and not page.portraits):
                 return
-            if run.review_required:
+            if run.review_enabled:
                 run.pages[page.url] = page
-            # Free two slots for the direct readers even if every web job is busy.
-            for token in self.scout_tokens[-2:]:
+                self.maybe_review()
+            # Make room for direct readers and, in the shared team, review and Lens.
+            slots = 4 if self.specialists else 2
+            for token in self.scout_tokens[-slots:]:
                 token.set()
         # A report image embedded with its exact full-name credit on a matching
         # profile can be shown before the first model request finishes.
@@ -811,7 +994,7 @@ class Research:
         publisher = domain(page.url)
         with run.lock:
             # A slow or failed fetch never reserves one of the three short reads.
-            if (not run.name and len(self.name_publishers) < 3
+            if ((not run.name or run.frozen) and len(self.name_publishers) < 3
                     and publisher not in self.name_publishers):
                 self.name_publishers.add(publisher)
                 self.submit('name', 'Name · ' + publisher, self.analyze, page, True, bool(alternate_publisher))
@@ -821,12 +1004,15 @@ class Research:
         run = self.run
         stage = 'firstName' if quick else 'firstWork'
         with run.lock:
-            if cancel.is_set() or run.cancel.is_set() or (quick and run.name):
+            if (cancel.is_set() or run.cancel.is_set() or (quick and run.name and not run.frozen)
+                    or (run.review_enabled and run.pages.get(page.url) != page)):
                 return
             run.timings.setdefault(stage + 'Read', round(time.monotonic() - run.started, 4))
-        answer = codex.read_source(page, cancel, self.model, name_only=quick)
+            exclude = sorted(run.rejected)
+        answer = codex.read_source(page, cancel, self.model, name_only=quick,
+                                   **({'exclude': exclude} if exclude else {}))
         with run.lock:
-            if run.cancel.is_set() or cancel.is_set():
+            if run.cancel.is_set() or cancel.is_set() or (run.review_enabled and run.pages.get(page.url) != page):
                 return
             run.timings.setdefault(stage + 'Response', round(time.monotonic() - run.started, 4))
             identity = answer if quick else answer['identity']
@@ -844,6 +1030,34 @@ class Research:
                 if evidence:
                     run.finding(name, candidate, evidence, linked=True)
 
+    def guide(self, action):
+        """Called with the visit lock after authenticating a phone command."""
+        run = self.run
+        if action == 'correct':
+            run.confirmed = True
+            run.rejected.discard(key(run.name))
+            if run.frozen:
+                run.frozen = None
+                self.expand(run.name, list(run.anchors.values()))
+            return
+        if action == 'incorrect':
+            run.confirmed = False
+            run.rejected.add(key(run.name))
+            run.clear_review()
+            run.frozen = run.screen()
+            run.review_credit = None
+            self.reset_discovery()
+        if run.name and not run.frozen:
+            self.submit('discovery', 'Operator suggestion', self.discover, run.name,
+                        'Look for independently documented public work matching the operator keywords.', [])
+            return
+        # Re-read the original evidence with the new context. Keep the current
+        # frame on screen until an alternative earns a supported correction.
+        for page in list(run.pages.values())[:4]:
+            self.submit('name', 'Recheck subject', self.analyze, page, True)
+        for lead in list(self.leads.values())[:2]:
+            self.submit('scout', 'Other credits', self.scout, lead, 'Alternative subject credits and event captions')
+
     def expand(self, name, pages):
         run = self.run
         with run.lock:
@@ -853,15 +1067,11 @@ class Research:
                 token.set()
             # Report reads can still change the ranking. Only the old identity's
             # web searches and verification jobs lose their cancellation token.
-            self.discovery_cancel.set()
+            self.reset_discovery()
             self.discovery_cancel = threading.Event()
-            self.cancel_idle()
             self.idle_delay = self.QUIET_SECONDS
             self.idle_index = 0
             self.idle_blocked = False
-            self.batch = None
-            self.explored.clear()
-            self.recent.clear()
             if self.continuous:
                 for fact in reversed(run.facts):
                     if fact['who'] == key(name) and fact['state'] == 'shown':
@@ -871,10 +1081,11 @@ class Research:
                 self.recent.reverse()
             prior = list(self.recent)
             run.timings['discoveryQueued'] = round(time.monotonic() - run.started, 4)
-            for topic in reversed(TOPICS):
+            for topic in reversed(ASTRA_TOPICS if self.specialists else TOPICS):
+                role = topic.split(' — ', 1)[0] if self.specialists else None
                 if prior or run.previous:
                     topic = 'Look for lesser-known or earlier examples of ' + topic.lower()
-                self.submit('discovery', topic, self.discover, name, topic, prior)
+                self.submit('discovery', topic, self.discover, name, topic, prior, role=role)
 
     def new_lead(self, fact):
         # Many short lines can come from one passage. Explore it only once.
@@ -888,11 +1099,32 @@ class Research:
         self.recent.append(lead)
         return lead
 
+    def schedule_handoff(self, role):
+        # Called under the visit lock. A busy recipient picks up its entire
+        # inbox in one subsequent turn. Never run two copies of that role.
+        self.submit('discovery', 'Handoff · ' + role, self.discover, self.run.name,
+                    SPECIALTIES[role], [], follow_up=True, role=role)
+
+    def route(self, sender, recipient, lead):
+        # Only the choice of specialty comes from the model. Construct the
+        # message here from a locally checked, published passage.
+        if (not isinstance(recipient, str) or recipient not in SPECIALTIES or sender == recipient
+                or self.handoffs >= len(SPECIALTIES)):
+            return
+        inbox = self.inboxes.setdefault(recipient, [])
+        if len(inbox) >= codex.MAX_LINES:
+            return
+        inbox.append(dict(lead, sender=sender))
+        self.handoffs += 1
+        log('SWARM', f'{sender} → {recipient} · verified lead')
+        if recipient not in self.assigned:
+            self.schedule_handoff(recipient)
+
     def follow_up(self, fact):
         """Prioritize newly published, verified leads over the quiet-period timer."""
         run = self.run
         with run.lock:
-            if (not self.continuous or self.closed.is_set() or run.cancel.is_set()
+            if (not self.continuous or self.closed.is_set() or run.cancel.is_set() or run.frozen
                     or fact['who'] != key(run.name) or fact['state'] != 'shown'):
                 return
             lead = self.new_lead(fact)
@@ -900,6 +1132,10 @@ class Research:
                 return
             self.idle_delay = self.QUIET_SECONDS
             self.idle_blocked = False
+            proof = fact['evidence'][0]
+            if self.specialists and 'sender' in proof:
+                self.route(proof['sender'], proof['pass_to'], lead)
+                return
             # Collect adjacent publications until a worker takes the batch. No
             # artificial delay and no timer firing when the sources go quiet.
             if self.batch is None or len(self.batch) == codex.MAX_LINES:
@@ -932,7 +1168,15 @@ class Research:
             if self.batch is leads:
                 self.batch = None
             anchors = self.anchors(name, leads)
-        answer = codex.discover(name, anchors, topic, cancel, self.model)
+            options = {'hint': run.hint} if run.hint else {}
+            role = run.tasks[task].get('role')
+            if role:
+                inbox = self.inboxes.pop(role, [])
+                if inbox:
+                    log('SWARM', f'{role} · received {len(inbox)} verified lead(s)')
+                options['team'] = dict(role=role, roles=list(SPECIALTIES), inbox=inbox,
+                                       known=[f['text'] for f in run.visible_facts()[-12:]])
+        answer = codex.discover(name, anchors, topic, cancel, self.model, **options)
         with run.lock:
             if cancel.is_set() or run.cancel.is_set():
                 return
@@ -949,13 +1193,26 @@ class Research:
                 if url:
                     by_url.setdefault(url, []).append(candidate)
             for url, candidates in by_url.items():
-                self.submit('verify', 'Check · ' + domain(url), self.verify, name, url, candidates, task)
+                request = (task, role, candidates)
+                if url in self.verifying:
+                    self.verifying[url].append(request)
+                    continue
+                batch = [request]
+                if self.specialists:
+                    self.verifying[url] = batch
+                self.submit('verify', 'Check · ' + domain(url), self.verify, name, url, batch)
 
-    def verify(self, task, name, url, candidates, agent, *, cancel):
+    def verify(self, task, name, url, batch, *, cancel):
         run = self.run
         with run.lock:
             page = run.pages.get(url)
-        page = page or fetch_page(Lead(url), cancel)
+        try:
+            page = page or fetch_page(Lead(url), cancel)
+        finally:
+            # A correction may have started another check of the same URL.
+            with run.lock:
+                if self.verifying.get(url) is batch:
+                    del self.verifying[url]
         if cancel.is_set() or f" {key(name)} " not in f" {key(page.text)} ":
             return
         with run.lock:
@@ -963,9 +1220,13 @@ class Research:
                 return
             linked = any(page.url == a.url or page.url in a.links or a.url in page.links
                          for a in run.anchors.values())
-            if linked:
+            if not linked:
+                return
+            for agent, role, candidates in batch:
                 for candidate in candidates:
                     evidence = check_evidence(candidate, page, agent)
                     if evidence:
                         evidence['checkedBy'] = task
+                        if role:
+                            evidence.update(sender=role, pass_to=candidate.get('pass_to', ''))
                         run.finding(name, candidate, evidence, linked=True)

@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from benchmark_research import ARTICLE, PROFILE, report
+from mirror_agents import ULTRA
 from mirror_lens import LensAgent, LENS_TOOL, astra_search, manual
 from reveal_codex import JobError
 
@@ -60,7 +61,7 @@ class LensProtocolTests(unittest.TestCase):
         self.call = dict(id=42, method='item/tool/call', params=dict(
             threadId='thread', turnId='turn', tool='google_lens_search', arguments={}))
 
-    def search(self, *events, pages=None):
+    def search(self, *events, pages=None, model='gpt-6.3-astra'):
         messages = [
             dict(id=1, result={}),
             dict(id=2, result=dict(thread=dict(id='thread', ephemeral=True))),
@@ -71,7 +72,15 @@ class LensProtocolTests(unittest.TestCase):
             dict(method='turn/completed', params=dict(threadId='thread', turn=dict(id='turn', status='completed'))),
         ]
         self.agent._next = Mock(side_effect=messages)
-        return self.agent.search_once(self.lookup, self.cancel, 'gpt-6.3-astra')
+        return self.agent.search_once(self.lookup, self.cancel, model)
+
+    def test_ultra_lens_uses_the_same_model_effort_and_tier_as_the_team(self):
+        self.search(self.call, pages=[], model=ULTRA)
+        calls = {c.kwargs.get('method'): c.kwargs.get('params') for c in self.agent._send.call_args_list}
+        self.assertEqual(calls['thread/start']['model'], 'gpt-6.3-astra')
+        self.assertEqual(calls['turn/start']['effort'], 'ultra')
+        self.assertEqual(calls['turn/start']['serviceTierForTurn'], 'priority')
+        self.lookup.assert_called_once()
 
     def test_only_observed_indices_can_be_selected(self):
         result = self.search(self.call, pages=[True, -1, 2, 1, 'https://example.com/fake', 1, 0])
@@ -82,6 +91,9 @@ class LensProtocolTests(unittest.TestCase):
         self.assertEqual(session['dynamicTools'], [LENS_TOOL])
         self.assertTrue(session['ephemeral'])
         self.assertEqual(session['model'], 'gpt-6.3-astra')
+        turn = next(c.kwargs['params'] for c in calls if c.kwargs.get('method') == 'turn/start')
+        self.assertEqual(turn['serviceTierForTurn'], 'priority')
+        self.assertEqual(turn['effort'], 'low')
         data = calls[-1].kwargs['result']['contentItems'][0]['text']
         self.assertEqual(json.loads(data), {'0': ARTICLE, '1': PROFILE})
 

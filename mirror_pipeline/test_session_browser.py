@@ -1,6 +1,7 @@
 """Synthetic visits and mocked CDP. Never contact a browser or a site."""
 
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import threading
 import unittest
@@ -82,7 +83,11 @@ class SessionBrowserTests(unittest.TestCase):
         self.mock('access_prompts', return_value=self.prompts)
         self.mock('decline_cookies', return_value=False)
         self.mock('control').return_value.count.return_value = 0
+        # An earlier update may have wrapped the resident session's _search.
+        # Use the build's original entry point, as the actual loader does.
+        session_search = driver.run_search.session_search
         self.search = self.mock('run_search', return_value=driver.result('no_match'))
+        self.search.session_search = session_search
         self.session = driver.SessionBrowser(self.downloads)
         self.addCleanup(self.session.close)
 
@@ -138,6 +143,46 @@ class SessionBrowserTests(unittest.TestCase):
         self.context.close.assert_not_called()
         self.assertEqual(self.other.mock_calls, [])
 
+    def test_real_miss_then_batch_timeout_keeps_notice_and_uses_only_fresh_frames(self):
+        self.session.prepare(self.shutdown)
+        selected = []
+        def select(page, run, photo, report, stop, *, validate):
+            validate(page)
+            driver.select_file(run, photo, self.field, None)
+            selected.append(run.timings['photoCount'])
+            if len(selected) in (2, 4, 5):
+                run.timings['startTimedOut'] = 16
+                raise JobError('Start Search timed out')
+            return driver.result('downloaded')
+        self.search.side_effect = select
+        prior = ()
+        for i, outcome in enumerate(('unresolved', 'start_timeout', 'unresolved', 'start_timeout',
+                                     'start_timeout'), 1):
+            run = self.visit()
+            run.consent['cumulative'] = True
+            run.frames = (run.photos[0].read_bytes(),) + prior
+            for n, frame in enumerate(prior, 2):
+                path = run.photos[0].with_name(f'frame-{n:02d}.jpg')
+                path.write_bytes(frame)
+                run.photos.append(path)
+                run.hashes.append(sha256_image(path))
+            if outcome == 'unresolved':
+                self.session.search(run)
+                run.timings.update(firstSource=1, firstNameResponse=2, researchComplete=3)
+            else:
+                with self.assertRaisesRegex(JobError, 'Start Search timed out'):
+                    self.session.search(run)
+            run.status('retrying' if i < 4 else 'exhausted', outcome)
+            prior = run.frames if i < 4 else ()
+            if i == 4:
+                self.assertEqual(run.screen()['phase'], 'exhausted')
+            if i == 5:
+                self.assertEqual(run.screen()['phase'], 'blocked')
+                self.assertTrue(run.retry_state.single_only)
+                self.assertFalse(run.retry_state.checked)
+            run.stop()
+        self.assertEqual(selected, [1, 2, 1, 1, 1])
+
     def test_lens_uses_only_the_authorized_report_url_on_one_separate_tab(self):
         image = 'https://example.org/picture.jpg'
         self.session.prepare(self.shutdown)
@@ -188,6 +233,70 @@ class SessionBrowserTests(unittest.TestCase):
             owned.close.assert_not_called()
             self.assertEqual(self.other.mock_calls, [])
 
+    def replacement_tab(self):
+        fresh = Mock(url='about:blank')
+        fresh.is_closed.return_value = False
+        fresh.evaluate.return_value = 'Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36'
+        fresh.goto.side_effect = lambda url, **kwargs: setattr(fresh, 'url', url)
+        fresh.locator.return_value = self.field
+        self.context.new_page.return_value = fresh
+        return fresh
+
+    def test_closed_warm_tab_replaced_on_same_connection_before_upload(self):
+        self.session.prepare(self.shutdown)
+        fresh = self.replacement_tab()
+        self.page.is_closed.return_value = True
+        run = self.visit()
+        self.session.search(run)
+        self.assertEqual(self.search.call_args.args[:2], (fresh, run))
+        self.search.assert_called_once()
+        self.connect.assert_called_once()
+        self.assertEqual(self.context.new_page.call_count, 2)
+        self.assertFalse(self.other.mock_calls)
+
+    def test_close_event_delivered_during_home_check_uses_fresh_owned_tab(self):
+        from playwright._impl._errors import TargetClosedError
+        self.session.prepare(self.shutdown)
+        fresh = self.replacement_tab()
+        self.field.input_value.side_effect = [TargetClosedError(), '']
+        run = self.visit()
+        self.session.search(run)
+        self.search.assert_called_once()
+        self.assertEqual(self.search.call_args.args[:2], (fresh, run))
+        self.connect.assert_called_once()
+
+    def test_picker_target_loss_recovered_once_only_before_file_handoff(self):
+        from playwright._impl._errors import TargetClosedError
+        self.session.prepare(self.shutdown)
+        fresh = self.replacement_tab()
+        run = self.visit()
+        self.search.side_effect = [TargetClosedError(), driver.result('no_match')]
+        self.session.search(run)
+        self.assertEqual([c.args[0] for c in self.search.call_args_list], [self.page, fresh])
+        self.assertEqual(self.context.new_page.call_count, 2)
+        self.search.side_effect = TargetClosedError()
+        run = self.visit()
+        with self.assertRaises(JobError):
+            self.session.search(run)
+        self.assertIn('pickerTimedOut', run.timings)
+        self.assertEqual(self.context.new_page.call_count, 3)
+
+    def test_closed_target_during_file_handoff_never_replays(self):
+        from playwright._impl._errors import TargetClosedError
+        self.session.prepare(self.shutdown)
+        def handoff(page, run, *args, **kwargs):
+            run.timings['browserReady'] = .5
+            self.page.is_closed.return_value = True
+            raise TargetClosedError()
+        self.search.side_effect = handoff
+        run = self.visit()
+        for _ in range(2):
+            with self.assertRaises(JobError):
+                self.session.search(run)
+        self.assertNotIn('pickerTimedOut', run.timings)
+        self.search.assert_called_once()
+        self.context.new_page.assert_called_once()
+
     def test_disconnected_chrome_before_new_visit_gets_a_fresh_tab_and_no_repeat(self):
         self.session.prepare(self.shutdown)
         first = self.visit()
@@ -196,12 +305,7 @@ class SessionBrowserTests(unittest.TestCase):
         replacement = Mock(contexts=[self.context])
         replacement.is_connected.return_value = True
         self.connect.return_value = replacement
-        fresh = Mock(url='about:blank')
-        fresh.is_closed.return_value = False
-        fresh.evaluate.return_value = 'Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36'
-        fresh.goto.side_effect = lambda url, **kwargs: setattr(fresh, 'url', url)
-        fresh.locator.return_value = self.field
-        self.context.new_page.return_value = fresh
+        fresh = self.replacement_tab()
         with self.assertRaises(JobError):
             self.session.search(first)
         self.connect.assert_called_once()
@@ -250,6 +354,54 @@ class SessionBrowserTests(unittest.TestCase):
                 self.session.search(self.visit())
         self.assertEqual(self.connect.call_count, 2)
         self.search.assert_not_called()
+
+    def test_closed_lid_timeout_does_not_disable_later_fresh_capture(self):
+        self.session.prepare(self.shutdown)
+        self.browser.is_connected.return_value = False
+        self.connect.side_effect = driver.PlaywrightTimeout('approval timed out')
+        missed = self.visit()
+        with self.assertRaises(JobError):
+            self.session.search(missed)
+        self.assertIn('pickerTimedOut', missed.timings)
+        self.assertLessEqual(self.connect.call_args.kwargs['timeout'], 20000)
+        with self.assertRaises(JobError):
+            self.session.search(missed)
+        self.search.assert_not_called()
+        self.assertEqual(self.connect.call_count, 2)
+        self.page.url = 'about:blank'
+        self.connect.side_effect = None
+        self.browser.is_connected.return_value = True
+        fresh = self.visit()
+        self.session.search(fresh)
+        self.assertEqual(self.connect.call_count, 3)
+        self.search.assert_called_once()
+        self.assertIs(self.search.call_args.args[1], fresh)
+
+    def test_running_legacy_receiver_recovers_only_for_an_activated_build(self):
+        self.session.prepare(self.shutdown)
+        self.session.browser = self.session.context = self.session.page = None
+        self.page.url = 'about:blank'
+        def original(session, run, visit_id):
+            raise JobError('Original build')
+        class Legacy(driver.SessionBrowser):
+            _search = original
+        old = Legacy(self.downloads)
+        self.addCleanup(old.close)
+        old.prepare(self.shutdown)
+        old.browser = old.context = old.page = None
+        self.page.url = 'about:blank'
+        driver.install_search_dispatch(Legacy)
+        dispatch = Legacy._search
+        driver.install_search_dispatch(Legacy)
+        self.assertIs(Legacy._search, dispatch)
+        with self.assertRaisesRegex(JobError, 'Original build'):
+            old.search(self.visit())
+        fresh = self.visit()
+        fresh.search_build = SimpleNamespace(run_search=self.search)
+        self.assertEqual(old.search(fresh)['status'], 'no_match')
+        self.search.assert_called_once()
+        with self.assertRaisesRegex(JobError, 'Original build'):
+            old.search(self.visit())
 
     def test_regular_chrome_remote_debugging_toggle_with_no_http_discovery(self):
         port = self.downloads / 'DevToolsActivePort'
@@ -309,6 +461,19 @@ class SessionBrowserTests(unittest.TestCase):
             worker.join(2)
         self.assertEqual(outcomes, [driver.result('no_match')])
         self.search.assert_called_once()
+
+    def test_unbound_prior_photo_is_rejected_even_with_a_valid_hash(self):
+        self.session.prepare(self.shutdown)
+        run = self.visit()
+        run.consent['cumulative'] = True
+        run.frames = (run.photos[0].read_bytes(), b'different')
+        extra = run.photos[0].with_name('frame-02.jpg')
+        extra.write_bytes(b'\xff\xd8\xffanother\xff\xd9')
+        run.photos.append(extra)
+        run.hashes.append(sha256_image(extra))
+        with self.assertRaises(JobError):
+            self.session.search(run)
+        self.search.assert_not_called()
 
     def test_interruption_after_selection_consumes_the_visit(self):
         self.session.prepare(self.shutdown)

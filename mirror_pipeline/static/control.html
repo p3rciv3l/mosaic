@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101010">
+<meta name="referrer" content="no-referrer">
+<title>Mosaic · Control</title>
+<style>
+*{box-sizing:border-box}
+body{background:#101010;color:#fafafa;margin:0;font:17px/1.4 -apple-system,BlinkMacSystemFont,Helvetica,sans-serif;letter-spacing:-.02em}
+main{width:min(100%,510px);margin:auto;padding:max(24px,env(safe-area-inset-top)) 22px max(24px,env(safe-area-inset-bottom))}
+header,section,form{display:flex;align-items:center;gap:10px}
+header{justify-content:space-between;border-bottom:1px solid #393939;padding-bottom:18px}
+b{font-size:24px;letter-spacing:-.065em}
+small{font:12px ui-monospace,monospace;text-transform:uppercase;letter-spacing:.075em;color:#bbb}
+#link::before{display:inline-block;content:"";height:8px;width:8px;border-radius:50%;background:#f95b50;margin-right:7px}
+#link.on::before{background:#6dd799}
+#camera{display:block;font-weight:600;color:#ffbe66;margin-bottom:12px}
+#camera.live{color:#6dd799}
+#stage.stopped{color:#ff746a}
+#detail{margin:12px 0 0;color:#ccc}
+h1{font-size:clamp(34px,10vw,54px);line-height:1.02;letter-spacing:-.065em;margin:10px 0 0;font-weight:600}
+article{padding:36px 0;min-height:190px}
+button,input{border:1px solid #494949;border-radius:12px;font:inherit;letter-spacing:inherit;min-height:56px;color:inherit;background:#232323;padding:12px}
+button{font-weight:600;touch-action:manipulation;cursor:pointer}
+button:active{transform:scale(.98)}
+button:disabled,input:disabled{opacity:.34;cursor:default}
+section button{flex:1}
+#correct,#send{background:#fafafa;color:#101010}
+label{display:block;margin:28px 0 8px}
+input{width:0;flex:1}
+#send{padding-inline:20px}
+p{color:#aaa;font-size:14px;margin:10px 0}
+#notice{min-height:42px;color:#fff}
+#team{border-top:1px solid #393939;padding:10px 0 24px}
+#agents{width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;background:none;border:0;padding:0;text-align:left}
+#agents::after{content:"";flex:none;width:46px;height:28px;border-radius:20px;background:radial-gradient(circle at 14px 50%,white 10px,transparent 11px),#515151}
+#agents[aria-checked=true]::after{background:radial-gradient(circle at 32px 50%,#101010 10px,transparent 11px),#6dd799}
+#mode{margin:0;color:#eee}
+footer{border-top:1px solid #393939;padding-top:20px}
+#wipe{width:100%;background:transparent;border-color:#7e413f;color:#ff7068}
+</style>
+<main>
+<header><b>Mosaic</b><small>Mac · <span id="link">Connecting</span></small></header>
+<article aria-live="polite">
+  <small id="camera">Checking camera</small>
+  <small id="count">Phone control</small>
+  <h1 id="stage">Connecting…</h1>
+  <p id="detail"></p>
+</article>
+<section><button id="correct" disabled>Correct</button><button id="incorrect" disabled>Incorrect</button></section>
+<p>Correct locks the name. Incorrect keeps the display up while the team searches elsewhere.</p>
+<label for="hint">Search hint</label>
+<form autocomplete="off"><input id="hint" maxlength="120" placeholder="Project, school, event…" required disabled><button id="send" disabled>Send</button></form>
+<p>Only share public clues the visitor approved. Hints stay off the mirror.</p>
+<p role="status" id="notice"></p>
+<div id="team" hidden>
+  <button id="agents" role="switch" aria-checked="false" aria-describedby="mode cost" disabled>Astra Ultra + Fast</button>
+  <p id="mode" role="status"></p>
+  <p id="cost">20 specialists use more of your plan. Changes apply to the next visitor and stay saved on this Mac.</p>
+</div>
+<footer><button id="wipe" disabled>Wipe &amp; restart</button>
+<p>Clear the iPad and start over with a fresh photo.</p></footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const token=location.hash.slice(1)||localStorage.getItem('mosaic.remote');
+if(location.hash){localStorage.setItem('mosaic.remote',token);history.replaceState(null,'',location.pathname)}
+let state={}, generation=0, busy=false, timer, stoppedVisit=null;
+function displayStatus(s){
+  const name=mode=>mode==='astra'?'Astra · 20':'Luna · 8 + Astra review';
+  el('team').hidden=!s.nextMode;
+  el('agents').setAttribute('aria-checked',String(s.nextMode==='astra'));
+  el('mode').textContent=s.nextMode?
+    (s.activeMode&&s.activeMode!==s.nextMode?'Now · '+name(s.activeMode)+' / ':'')+'Next · '+name(s.nextMode):'';
+  const paused=s.stage==='Waiting for iPad';
+  const live=!!s.target;
+  el('camera').textContent=live?'iPad camera live':paused?'No live iPad feed':'Camera unconfirmed';
+  el('camera').className=live?'live':'';
+  el('count').textContent=s.attempt?'Visit '+s.number+' · Try '+s.attempt+' / 4':'Phone control';
+  // After a stop the receiver retires the attempt but may still be tracking
+  // the visitor. Retain the last observed failure until a new search or wipe.
+  if(s.stage==='Search stopped')stoppedVisit=s.number;
+  else if(s.attempt||paused||s.number!==stoppedVisit)stoppedVisit=null;
+  const stopped=stoppedVisit!==null;
+  const finished=s.attempt===4&&s.stage==='Waiting for visitor';
+  el('stage').textContent=stopped?(s.attempt?'Search stopped':'Last search stopped'):
+    finished?'Four tries finished':s.stage;
+  el('stage').className=stopped?'stopped':'';
+  el('detail').textContent=stopped?'Check Chrome on the Mac. Tap Wipe & restart for a fresh search.':
+    finished?'Waiting for the next visitor.':'';
+}
+function buttons(){
+  const disabled=busy||!state.target;
+  el('agents').disabled=busy||!state.nextMode;
+  el('correct').disabled=el('incorrect').disabled=disabled||!state.vote;
+  el('hint').disabled=el('send').disabled=disabled||!state.hint;
+  el('wipe').disabled=disabled;
+}
+async function api(data){
+  const controller=new AbortController(),limit=setTimeout(()=>controller.abort(),4000);
+  try{
+    const r=await fetch('/control',{method:'POST',cache:'no-store',signal:controller.signal,
+      headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(data)});
+    if(!r.ok)throw r.status;
+    return await r.json();
+  }finally{clearTimeout(limit)}
+}
+async function refresh(){
+  clearTimeout(timer);
+  if(document.hidden||busy)return;
+  const request=++generation;
+  try{
+    const next=await api({action:'status'});
+    if(request!==generation)return;
+    if(state.target && state.target.split('.')[0]!==next.target?.split('.')[0]){
+      el('hint').value='';el('notice').textContent='';
+    }
+    state=next;
+    displayStatus(state);
+    el('link').textContent='Connected'; el('link').className='on';
+  }catch(e){
+    if(request!==generation)return;
+    state={}; el('link').textContent='Offline';el('link').className='';
+    el('hint').value='';
+    displayStatus({stage:e===403?'Open the current phone link':'Reconnecting…'});
+  }finally{
+    if(request===generation){buttons();timer=setTimeout(refresh,1000)}
+  }
+}
+async function send(action){
+  const switching=action==='agents';
+  if(busy||!(switching?state.nextMode:state.target))return;
+  busy=true;generation++;clearTimeout(timer);buttons();
+  try{
+    await api(switching?{action,mode:state.nextMode==='astra'?'standard':'astra'}:
+      {action,target:state.target,...(action==='hint'?{hint:el('hint').value.trim()}:{})});
+    if(action==='wipe')stoppedVisit=null;
+    if(action==='hint'||action==='wipe')el('hint').value='';
+    el('notice').textContent=({correct:'Name locked.',incorrect:'Looking for another person.',hint:'Hint sent.',wipe:'Starting over.',agents:'Saved for the next visitor.'})[action];
+  }catch(e){
+    el('notice').textContent=switching?'Could not confirm the change. Check the saved team.':
+      ({409:'The visit changed. Check the screen.',400:'Use a short public clue without links or contacts.',429:'Give the last hint a moment.'})[e]||'Could not confirm. Check the screen.';
+  }finally{busy=false;state.nextMode=null;if(!switching)state.target=null;buttons();refresh()}
+}
+for(const action of ['correct','incorrect','wipe','agents'])el(action).onclick=()=>send(action);
+document.querySelector('form').onsubmit=e=>{e.preventDefault();send('hint')};
+function wake(){
+  generation++;clearTimeout(timer);state={};buttons();el('hint').value='';
+  if(!document.hidden)refresh();
+}
+document.addEventListener('visibilitychange',wake);
+addEventListener('pageshow',wake);addEventListener('online',wake);
+</script>
+</html>

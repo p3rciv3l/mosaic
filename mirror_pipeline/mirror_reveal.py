@@ -30,7 +30,8 @@ from mirror_prompt import confirm
 from mirror_queue import sha256_image
 from mirror_uploads import open_archive, record_upload
 import reveal_codex as codex
-from reveal_research import MAX_AGENTS, Research, ShownFacts, Visit
+from mirror_agents import ASTRA, SLOTS, STANDARD, ULTRA
+from reveal_research import Research, ShownFacts, Visit
 from reveal_sources import MAX_REPORT, NoSources, Page, read_report, space, warm_reader
 
 STATIC = Path(__file__).resolve().with_name('static')
@@ -53,14 +54,16 @@ def open_display(url):
 
 
 class Installation:
-    def __init__(self, args, *, archive=None):
+    def __init__(self, args, *, archive=None, agent_settings=None):
         self.args = args
         self.archive = archive
+        self.agent_settings = agent_settings
         self.upload_count = 0
         self.ready = secrets.token_hex(16)
         self.lock = threading.RLock()
         self.arrival = threading.Condition(self.lock)
         self.current = self.last_capture = None
+        self.search_build = None  # Changes only the starting point for a new visitor.
         self.displays = {}
         self.owner = None
         self.camera_lock = threading.Lock()
@@ -72,6 +75,7 @@ class Installation:
         self.last_display = time.monotonic()
         self.finished_at = None
         self.attempt = 1
+        self.fresh_start = False
         self.consumed = False
         self.last_progress = None
         self.history = ShownFacts(replay=not (args.once or args.fixed)) if args.live else None
@@ -213,7 +217,7 @@ class Installation:
                     print(f'Time to name MISS  no display acknowledgment  target {NAME_TARGET_MS} ms',
                           flush=True)
                 with run.lock:
-                    if self.history:
+                    if self.history and run.history is self.history:
                         self.history.save(run)
                     run.stop()
                     if getattr(self.args, 'retry', None) is not None:
@@ -267,6 +271,12 @@ class Installation:
                     print('Ambiguous camera view. Visit stopped.', flush=True)
                     self.close_camera('finished')
                     return
+                if phase == 'uncertain':
+                    if run:
+                        with run.lock:
+                            run.frames = ()
+                            run.hint = ''
+                    return
                 if phase in ('departed', 'cleared', 'interrupted'):
                     if run:
                         self.end(run)
@@ -284,15 +294,26 @@ class Installation:
                     if run:
                         run.hide_for_absence(phase == 'hidden')
                 elif phase in ('selected', 'retake'):
+                    if getattr(self.args, 'retry', None) and self.args.retry.reset.is_set():
+                        return
+                    prior, hint = (), ''
+                    build = self.search_build
+                    mode = STANDARD
                     if phase == 'retake':
                         if (not run or run.phase != 'retrying' or self.attempt >= MAX_ATTEMPTS
                                 or not self.args.retry.ready(self.last_frame)):
                             return
+                        prior, hint = run.frames, run.hint
+                        build = run.search_build
+                        mode = run.agent_mode
+                        self.fresh_start = run.history is None
                         self.end(run)
                         self.attempt += 1
                         run = None
                     elif not run:
                         self.attempt = 1
+                        if self.agent_settings:
+                            mode = self.agent_settings.read()
                     if run or self.consumed or self.shutdown.is_set():
                         return
                     if self.desktop and self.desktop.owner_authorized and (
@@ -301,8 +322,15 @@ class Installation:
                             or self.last_frame - (steady_at + steady_ms / 1000) > .6):
                         self.close_camera('finished')
                         return
-                    run = Visit(demo=not self.args.live, history=self.history, steady_at=steady_at,
-                                visit_id=self.desktop.visit_id if self.desktop else None)
+                    new_visit = build.Visit if build else Visit
+                    run = new_visit(demo=not self.args.live, history=None if self.fresh_start else self.history,
+                                    steady_at=steady_at, visit_id=self.desktop.visit_id if self.desktop else None)
+                    run.search_build = build
+                    run.agent_mode = mode
+                    self.fresh_start = False
+                    if self.session and getattr(self.args, 'foreground', False):
+                        run.frames = tuple(images) + prior
+                        run.hint = hint
                     if self.desktop:
                         run.scratch = self.desktop.claim()
                     self.activate(run, self.owner)
@@ -365,6 +393,7 @@ class Installation:
             else:
                 run.consent = dict(search=True, publicReveal=True, selfTest=self.args.once and not prearranged,
                                    googleLens=prearranged and self.args.live and bool(self.session),
+                                   cumulative=prearranged and self.args.live and bool(self.session),
                                    chrome=bool(self.desktop or self.session), at=launch_time or time.time(),
                                    source=('verbal consent' if prearranged else
                                            'self-test launch' if launch_time is not None else 'switch'))
@@ -435,7 +464,7 @@ class Installation:
                     if not run.scratch:
                         run.scratch = tempfile.TemporaryDirectory(prefix='mirror-visit-')
                     photos = []
-                    for i, image in enumerate(run.selected):
+                    for i, image in enumerate(run.frames or run.selected):
                         path = (self.desktop.photo if self.desktop else
                                 Path(run.scratch.name) / f'frame-{i + 1:02d}.jpg')
                         staging = path.with_suffix('.part')
@@ -473,6 +502,8 @@ class Installation:
             run.photos.clear()
             run.hashes.clear()
             if self.attempt >= MAX_ATTEMPTS:
+                run.frames = ()
+                run.hint = ''
                 run.status('exhausted', outcome)
                 print(f'All {MAX_ATTEMPTS} tries ended without verified information.', flush=True)
                 return
@@ -484,6 +515,7 @@ class Installation:
 
     def fail(self, run, exc):
         if not run.cancel.is_set():
+            self.stop_pending_report(run)
             reason = str(exc) if (self.desktop or self.session) and isinstance(exc, codex.JobError) else type(exc).__name__
             print(f'Visit stopped at {run.phase} ({reason}).', flush=True)
             if run.phase == 'browser' and getattr(self.args, 'foreground', False):
@@ -492,6 +524,14 @@ class Installation:
                 if 'startTimedOut' in run.timings:
                     return self.finish_attempt(run, 'start_timeout')
             run.status('blocked')
+
+    @staticmethod
+    def stop_pending_report(run):
+        with run.lock:
+            if run.report_pending:
+                run.report_pending = False
+                if run.research:
+                    run.research.close()
 
     def handoff(self, run, photos):
         """Start at most one job for the burst and keep checking presence."""
@@ -521,6 +561,8 @@ class Installation:
                 background(rehearse, run)
             else:
                 run.status('browser')
+                if self.session and getattr(self.args, 'foreground', False):
+                    run.on_sources = partial(self.early_sources, run)
                 run.timings['photoReady'] = round(time.monotonic() - run.started, 4)
                 background(self.chrome, run)
 
@@ -575,9 +617,11 @@ class Installation:
                         if status == 'downloaded':
                             done.set()
                         elif status == 'no_match' or (status == 'poor_quality' and getattr(self.args, 'foreground', False)):
+                            self.stop_pending_report(run)
                             self.finish_attempt(run, status)
                             return
                         elif driver:
+                            self.stop_pending_report(run)
                             print(f'Browser search stopped ({status}). No second search submitted.', flush=True)
                             run.status('blocked')
                             return
@@ -612,12 +656,39 @@ class Installation:
                 if self.desktop and self.desktop.worker:
                     self.desktop.worker.close()
 
+    def research_for(self, run):
+        if run.research:
+            return run.research
+        build = getattr(run, 'search_build', None)
+        wireless = self.args.live and getattr(self.args, 'foreground', False)
+        model, workers = self.args.model, self.args.workers
+        reviewer = self.args.browser_model if wireless else None
+        if wireless and run.agent_mode == ASTRA:
+            model = reviewer = ULTRA
+            workers = SLOTS[ASTRA]
+        search = None
+        if wireless and self.session and not self.session.lens_paused:
+            search = partial(build.parallel_search if build else parallel_search, self.session, reviewer)
+        research = build.Research if build else Research
+        return research(run, workers, model, continuous=self.args.live,
+                        review_model=reviewer, image_search=search,
+                        on_unresolved=self.finish_attempt if wireless else None)
+
+    def early_sources(self, run, leads):
+        with run.lock:
+            if (run is not self.current or run.cancel.is_set() or run.hidden or run.phase != 'browser'
+                    or 'searchStarted' not in run.timings or not leads
+                    or run.consent.get('publicReveal') is not True):
+                return
+            self.research_for(run).begin(leads, early=True)
+
     def report(self, run, pdf):
         run.status('reading', 'Reading report links.')
         run.timings['reportParseStarted'] = round(time.monotonic() - run.started, 4)
         wireless = self.args.live and getattr(self.args, 'foreground', False)
         try:
-            leads = read_report(pdf)
+            build = getattr(run, 'search_build', None)
+            leads = (build.read_report if build else read_report)(pdf)
         except NoSources as exc:
             if not wireless:
                 self.fail(run, exc)
@@ -635,12 +706,7 @@ class Installation:
             if run.scratch:
                 run.scratch.cleanup()
                 run.scratch = None
-            research = Research(run, self.args.workers, self.args.model, continuous=self.args.live,
-                                review_model=self.args.browser_model if wireless else None,
-                                image_search=(partial(parallel_search, self.session, self.args.browser_model)
-                                              if wireless and self.session and not self.session.lens_paused else None),
-                                on_unresolved=self.finish_attempt if wireless else None)
-            research.begin(leads)
+            self.research_for(run).begin(leads)
 
 
 def rehearse(run):
@@ -784,7 +850,7 @@ def settings(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8878)
     parser.add_argument('--open', action='store_true', help='Open the mirror in a new browser window')
-    parser.add_argument('--workers', type=int, choices=range(3, MAX_AGENTS+1), default=MAX_AGENTS,
+    parser.add_argument('--workers', type=int, choices=range(3, SLOTS[STANDARD]+1), default=SLOTS[STANDARD],
                         help='Maximum simultaneous Luna jobs across extraction and discovery')
     parser.add_argument('--model', default='gpt-6-luna')
     parser.add_argument('--browser-model', default='gpt-6.3-astra')

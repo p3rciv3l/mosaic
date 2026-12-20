@@ -2,8 +2,9 @@
 
 from collections import deque
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
+import threading
 import time
 
 from mirror_capture import PersonDetector, jpeg
@@ -15,6 +16,7 @@ class PhotoRetry:
     """A pending retry tracks departures immediately but only accepts later frames."""
 
     ready_at: float | None = None
+    reset: threading.Event = field(default_factory=threading.Event)
 
     def schedule(self, now):
         self.ready_at = now + 3.0
@@ -160,6 +162,15 @@ def _track(args, stop, update, tracker, bodies):
     snapshot = getattr(args, 'snapshot', None)
     while not stop.is_set():
         offset,frame = reader.read()
+        if retry and retry.reset.is_set():
+            retry.reset.clear()
+            retry.clear()
+            gate.reset()
+            samples.clear()
+            active = body = missing = vacant = last = None
+            next_body = next_detect = 0
+            update('cleared')
+            continue
         now = reader.origin+offset
         if now+.002 < next_detect:
             continue
@@ -174,6 +185,11 @@ def _track(args, stop, update, tracker, bodies):
             # little jitter but never count a paused link or a long gap.
             if now-last > 1.5 or getattr(reader, 'paused', False):
                 missing = vacant = None
+                samples.clear()
+                gate.reset()
+                update('uncertain')
+                if getattr(reader, 'paused', False):
+                    continue
             # An arrival can interrupt the failure notice only after the prior
             # face and torso have both gone. A head turn still keeps the visit.
             # A competing foreground face throughout a retry is not an empty room.

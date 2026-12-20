@@ -52,7 +52,7 @@ class ReviewTests(unittest.TestCase):
         with self.visit.changed:
             self.assertTrue(self.visit.changed.wait_for(lambda: not self.pool.jobs, timeout=3))
 
-    def test_first_name_remains_private_until_independent_review(self):
+    def test_luna_can_show_a_name_and_start_discovery_while_astra_is_still_reading(self):
         started, release = threading.Event(), threading.Event()
         def review(*args, **kwargs):
             started.set()
@@ -62,13 +62,16 @@ class ReviewTests(unittest.TestCase):
         self.begin(ARTICLE, PROFILE)
         try:
             self.assertTrue(started.wait(1))
-            self.assertNotIn('name', self.visit.screen())
-            self.search.assert_not_called()
+            with self.visit.changed:
+                self.assertTrue(self.visit.changed.wait_for(lambda: self.visit.name and
+                    'firstDiscoveryResponse' in self.visit.timings, timeout=1))
+            self.assertEqual(self.visit.screen()['name'], NAME)
+            self.assertNotIn('astraReviewed', self.visit.timings)
         finally:
             release.set()
         self.drain()
         self.assertEqual(self.visit.screen()['name'], NAME)
-        self.assertEqual(self.agent.call_count, 1)
+        self.assertIn(self.agent.call_count, (1, 2))
         self.assertEqual(self.agent.call_args.args[3], ASTRA)
         self.assertEqual({c.args[0] for c in self.search.call_args_list}, {NAME})
 
@@ -76,7 +79,40 @@ class ReviewTests(unittest.TestCase):
         self.agent.return_value = proof(WRITER, ARTICLE)
         self.begin(ARTICLE, PROFILE)
         self.drain()
-        self.assertNotIn('name', self.visit.screen())
+        self.assertEqual(self.visit.screen()['name'], NAME)
+        self.assertTrue(all(c.args[0] == NAME for c in self.search.call_args_list))
+
+    def test_one_exact_subject_passage_sends_name_and_work_before_astra_finishes(self):
+        # A publisher may give the subject in running text rather than a caption or h1.
+        text = f'Featured artist {NAME} built the rain harp.'
+        self.pages[PROFILE] = Page(PROFILE, text, headings=('A studio visit',), matched_image=True)
+        credit = dict(proof(NAME, PROFILE), quote=text)
+        finding = dict(credit, text='Built the rain harp.', category='project')
+        release = threading.Event()
+        def review(*args):
+            release.wait(3)
+            return dict(credit, ambiguity='No separate caption')
+        self.agent.side_effect = review
+        with patch('reveal_codex.read_source', return_value=dict(credit, identity=credit, findings=[finding])):
+            self.begin(PROFILE)
+            try:
+                with self.visit.changed:
+                    self.assertTrue(self.visit.changed.wait_for(
+                        lambda: self.visit.visible_facts() and 'firstDiscoveryResponse' in self.visit.timings, 1))
+                    self.assertNotIn('astraReviewed', self.visit.timings)
+                    view = self.visit.screen()
+                    self.assertEqual(view['name'], NAME)
+                    self.assertEqual(view['facts'], [finding['text']])
+            finally:
+                release.set()
+            self.drain()
+            self.assertEqual(self.visit.screen(), view)
+
+    def test_lone_byline_is_never_the_fallback_subject(self):
+        self.agent.return_value = proof(WRITER, ARTICLE)
+        self.begin(ARTICLE)
+        self.drain()
+        self.assertFalse(self.visit.name)
         self.search.assert_not_called()
 
     def test_lens_can_supply_a_later_credit_before_astra_decides(self):
@@ -90,16 +126,15 @@ class ReviewTests(unittest.TestCase):
         self.begin(ARTICLE, image_search=lens)
         try:
             self.assertTrue(ready.wait(1))
-            with self.visit.changed:
-                self.assertTrue(self.visit.changed.wait_for(lambda: self.visit.names, timeout=1))
             self.assertNotIn('name', self.visit.screen())
-            self.agent.assert_not_called()
+            with self.visit.changed:
+                self.assertTrue(self.visit.changed.wait_for(lambda: 'astraReviewed' in self.visit.timings, timeout=1))
         finally:
             release.set()
         self.drain()
         self.assertEqual(self.visit.screen()['name'], NAME)
         self.assertEqual(self.fetch.call_count, 2)
-        self.assertEqual(self.agent.call_count, 1)
+        self.assertIn(self.agent.call_count, (1, 2))
         self.assertIn(PROFILE, self.agent.call_args.args[0])
 
     def test_lens_failure_preserves_the_publisher_review(self):
@@ -126,7 +161,7 @@ class ReviewTests(unittest.TestCase):
             self.begin(PROFILE, image_search=partial(parallel_search, session, ASTRA))
             self.drain()
         self.assertTrue(lens.is_set())
-        self.assertEqual(agent.call_args.args[1:], (self.visit.cancel, ASTRA))
+        self.assertEqual(agent.call_args.args[1:], (self.pool.closed, ASTRA))
         session.image_sources.assert_called_once_with(self.visit, IMAGE)
         self.assertEqual(self.visit.screen()['name'], NAME)
         self.agent.assert_called_once()
@@ -139,36 +174,48 @@ class ReviewTests(unittest.TestCase):
         lookup.assert_not_called()
         self.assertEqual(self.visit.screen()['name'], NAME)
 
-    def test_ambiguity_cannot_unlock_facts(self):
+    def test_uncertain_background_verdict_preserves_the_supported_display(self):
         self.agent.return_value = dict(proof(NAME, PROFILE), ambiguity='Multiple people')
         self.begin(PROFILE)
         self.drain()
-        self.assertNotIn('name', self.visit.screen())
-        self.search.assert_not_called()
+        self.assertEqual(self.visit.screen()['name'], NAME)
+        self.assertTrue(all(c.args[0] == NAME for c in self.search.call_args_list))
 
     def test_made_up_quote_is_rejected_even_for_a_real_profile(self):
         self.agent.return_value = dict(proof(NAME, PROFILE), quote=NAME + ' won a prize.')
         self.begin(PROFILE)
         self.drain()
-        self.assertNotIn('name', self.visit.screen())
+        self.assertEqual(self.visit.screen()['name'], NAME)
         self.assertIn('astraUnresolved', self.visit.timings)
-        self.search.assert_not_called()
+        self.assertTrue(self.search.called)
 
-    def test_reviewer_outage_does_not_release_an_unchecked_name(self):
+    def test_reviewer_outage_preserves_a_supported_luna_name(self):
         self.agent.side_effect = TimeoutError('offline')
         self.begin(PROFILE)
         self.drain()
-        self.assertNotIn('name', self.visit.screen())
+        self.assertEqual(self.visit.screen()['name'], NAME)
         self.assertIn('astraFailed', self.visit.timings)
-        self.search.assert_not_called()
+        self.assertTrue(self.search.called)
 
-    def test_conflicting_portrait_credits_are_not_resolved_by_arrival_order(self):
+    def test_conflicting_equal_credits_can_be_corrected_by_the_reviewer(self):
         other = 'https://example.net/people/other'
         self.pages[other] = Page(other, WRITER, (WRITER,), (WRITER,), matched_image=True)
-        self.begin(other, PROFILE)
+        ready, release = threading.Event(), threading.Event()
+        def lookup(visit, image):
+            ready.set()
+            release.wait(2)
+            return [PROFILE]
+        self.begin(other, image_search=lookup)
+        try:
+            self.assertTrue(ready.wait(1))
+            with self.visit.changed:
+                self.assertTrue(self.visit.changed.wait_for(lambda: self.visit.name, timeout=1))
+            self.assertEqual(self.visit.screen()['name'], WRITER)
+        finally:
+            release.set()
         self.drain()
-        self.assertNotIn('name', self.visit.screen())
-        self.search.assert_not_called()
+        self.assertEqual(self.visit.screen()['name'], NAME)
+        self.assertEqual(self.visit.revision, 1)
 
     def test_unmatched_lens_page_cannot_contribute_a_credit(self):
         self.pages[PROFILE] = Page(PROFILE, NAME, (NAME,), (NAME,), matched_image=False)
@@ -209,4 +256,3 @@ class ReviewTests(unittest.TestCase):
         self.pool.fetch.shutdown(wait=True)
         self.assertEqual(self.visit.screen(), {})
         self.assertFalse(self.visit.pages or self.visit.names or self.visit.review_credit)
-        self.search.assert_not_called()

@@ -14,7 +14,8 @@ The preview stays on the iPad until that tap. Mosaic connects and requests
 full screen. If Safari shows **Full screen**, tap it to hide the controls.
 Once the iPad display is ready, Mosaic waits 10 seconds before looking for
 a steady face. Setup frames are discarded. Tracking works with the toolbar
-visible. Each visit can send up to four fresh photos to PimEyes.
+visible. Each visit can capture up to four photos for PimEyes. Retries include
+earlier photos while multi-photo searches work and tracking stays continuous.
 
 For a Home Screen launch, open [Mosaic](https://p3rciv3l.github.io/mosaic/?v=19)
 in iPad Safari, choose **Share → Add to Home Screen**, and leave **Open as Web App**
@@ -26,25 +27,26 @@ camera indicator. Scanning with the Camera app still opens the Safari flow.
 
 Keep Terminal open. It shows pairing, video health, visit and attempt numbers,
 search and PDF timings, research activity, display confirmations and departure.
-The first image and source pair in a verified report starts up to eight Luna
-workers while the Mac reads the original pages. They look for other pages from
-the same publisher. The Mac checks the image links locally and retries transient
-page failures twice. In the live iPad and Mac modes, Astra starts a Google
-Lens search alongside Luna. Playwright opens a temporary Google Images tab
+The Mac checks public publisher links as soon as they appear in Best Matches
+and adds any new sources from the verified PDF. When an image and source
+are paired, the selected team looks for other pages from the
+same publisher. The Mac retries transient page failures twice.
+In live iPad and Mac modes, Astra Fast can also start a Google Lens search
+after report verification. Playwright opens a temporary Google Images tab
 on the existing regular Chrome connection and submits the first eligible
 public HTTPS image link in that report once. The camera photo, full frame
 and PDF stay out of Lens.
 There is no Google search when PimEyes returns no report or no eligible image.
 If Google requests verification, Mosaic leaves the tab open for the operator.
-A challenge or browser failure pauses Lens for this session. Luna continues.
+A challenge or browser failure pauses Lens for this session. Other research continues.
 
 The Lens agent selects up to four additional publisher pages. The Mac requires
 the exact report image URL and a credit on the page. Copies hosted under a
-different URL can be missed. A separate Astra reviewer checks publisher text and
-captions independently of the proposed winner. A name must agree with
-verified evidence on the same page before it can appear, restore saved
-findings or start public-work research. Ambiguity leaves the display blank
-while the normal retry process continues. No gender guess is used.
+different URL can be missed. The first supported name can appear immediately.
+Astra Fast independently checks publisher text and captions in the background.
+It can correct the name later when the evidence supports someone else. An
+inconclusive review leaves the display alone. Mistakes are possible. Mosaic
+does not infer race or gender from appearance or names.
 Closing the iPad tab ends that visit. Leave the Mac running
 and scan its new QR code to reconnect with the same Chrome attachment.
 Use Ctrl+C in the original Terminal or `mosaic stop` to end the session.
@@ -73,6 +75,11 @@ separate. Keep the folder and filenames unchanged for automatic cleanup.
 | `mosaic lens` | Paste a public image link or choose a saved report and search once in regular Chrome |
 | `mosaic --rehearse` | Local rehearsal with fictional results |
 | `mosaic status` | Check the current session from another Terminal window |
+| `mosaic agents` | Show the saved team for the next visitor |
+| `mosaic agents astra` | Switch to 20 Astra Ultra + Fast specialists |
+| `mosaic agents standard` | Restore eight Luna Fast workers with separate Astra review and Lens |
+| `mosaic update` | Test and apply local search changes for the next visitor without disconnecting the iPad |
+| `mosaic rollback` | Restore the previous search build for future visitors during this session |
 | `mosaic uploads` | Review the last 24 hours of Chrome selections in Finder |
 | `mosaic stop` | Disconnect the iPad and stop the current receiver |
 | `mosaic check` | Check setup and test the research scheduler locally without uploading a photo |
@@ -80,6 +87,55 @@ separate. Keep the folder and filenames unchanged for automatic cleanup.
 Running the same command again opens the current dashboard and follows its
 progress. Stop the receiver before changing modes. The alias `mosaic --preview`
 also works.
+
+## Choosing the research team
+
+Use the **Astra Ultra + Fast** switch on the phone or run `mosaic agents astra`
+on the Mac. The setting survives restarts and applies to the next visitor in
+`mosaic`, `mosaic preview` and `mosaic local`. An ongoing visit keeps its team
+through every retry. Turn it off or run `mosaic agents standard` to go back.
+The standard team is the default.
+
+The Astra team shares up to 20 simultaneous jobs across publisher searches,
+direct reads, Lens, attribution checks and follow-ups. Once a name has
+support, specialists cover different kinds of work, including software,
+exhibitions, publications and film credits. Each specialist can send another
+specialist a verified lead. For example, Film can send Awards a festival
+screening to check against prize records. Watch for **SWARM** lines in the
+receiver's Terminal. They show which roles exchanged leads, without naming
+the visitor. The attribution reviewer works independently.
+
+Ultra reasoning and Fast priority can use significantly
+more of your plan. More agents do not guarantee a faster or better match.
+
+## Phone control
+
+Open the [phone QR code](http://127.0.0.1:8879/control-qr) on the Mac or
+expand **Phone control** on the [Mac dashboard](http://127.0.0.1:8879/).
+Scan it with your phone. Keep the QR private. Anyone
+with it can operate the display for the rest of this receiver session.
+Use trusted Wi-Fi because these controls use local HTTP. The phone reconnects
+when you return to the page. After a Mac receiver restart, scan a new code.
+
+The phone shows its connection to the Mac, the iPad feed and search progress
+separately. The Mac dashboard also shows the frame rate. If the Chrome search
+tab closes before photo selection, Mosaic opens a fresh tab once on the same
+connection. It never repeats an upload to recover a closed tab.
+
+- **Correct** locks the displayed name for this visitor.
+- **Incorrect** keeps the display in place while the team checks other subjects.
+- **Search hint** guides the team's searches with a short public clue approved
+  by the visitor. It stays off the iPad and out of the source reader's prompt.
+- **Wipe & restart** clears the display and starts a fresh search without
+  re-pairing. It does not delete archived photos or external service records.
+
+## Updating during a session
+
+Run `mosaic update` from another Terminal after saving local search changes.
+The current visitor keeps the same build through all retries. The next
+visitor gets the checked update. A receiver started before this feature
+needs one restart and pairing. Camera, connection and browser asset changes
+still require a restart or page reload. See [live updates](mirror_pipeline/LIVE_UPDATES.md).
 
 ## Search one image with Google Lens
 
@@ -129,9 +185,10 @@ from `mirror_pipeline/` instead of the launcher. [Engineering notes](mirror_pipe
 ## Run live wireless visits
 
 **Obtain verbal consent before anyone enters camera view.** Explain that the
-system can send up to four photos per visit to PimEyes, send one public report
-image link per verified report to Google Lens, research public sources and
-display the name and findings, including on return during this session.
+system can take up to four photos per visit and send earlier photos again on
+each PimEyes retry. It can send one public report image link per verified report
+to Google Lens, research public sources with operator hints and display the name
+and findings, including on return during this session.
 Include 24 hours of photo storage on this Mac for operator review, even when
 there is no match. Older iPad pages show a correction during pairing. Tap
 **Continue pairing** after reading it.
@@ -156,21 +213,30 @@ The software cannot check consent or distinguish namesakes.
    The selected crop excludes other detected faces.
    After selection, MediaPipe tracks the participant’s body and face. A head
    turn, fidget or second face does not start another search. The visit clears
-   after both the tracked body and face have been missing for 10 continuous
+   after both the tracked body and face have been missing for three continuous
    seconds. Tracking uses geometry and can confuse people who trade places or
    overlap. A blocked request is never replayed within the same visit.
 5. Mosaic tries up to four times per person. After a no-match, rejected photo,
    picker or start timeout, or a finished report with no verified name, it
    waits three seconds for the person to move, then looks for a fresh steady photo.
+   Each search uses the latest photo first. The third try can include three
+   photos in one submission. A single-file picker uses only the latest photo.
+   If a multi-photo selection times out before Start Search, Mosaic uses one
+   fresh photo per try until Chrome reconnects. The timeout counts toward the four tries.
+   A long video gap drops earlier photos and hints from subsequent tries.
    A source URL or image alone does not end the search. A supported name stops
    retries and public findings can continue to appear. Departure cancels
    pending retries. An uncertain submission, sign-in prompt, terms change or
    verification challenge stops automatic submission.
    If the connection to Chrome has dropped before a new upload, Mosaic tries
-   to reconnect once. Click **Allow** if prompted. If Chrome refuses the
-   connection, restart Mosaic when the installation is idle.
+   to reconnect once per fresh attempt. Click **Allow** on the Mac within
+   15 seconds if prompted. A timeout before upload permits a fresh attempt.
+   If Chrome explicitly refuses the connection, restart Mosaic when idle.
    After four unsuccessful tries the iPad shows “You are hard to find.” in red
-   until the next person arrives. After a failure, a new arrival can start once
+   until the next person arrives. A final timeout preserves that outcome if
+   an earlier check completed without a match during continuous tracking.
+   If no check completed and the final attempt fails technically, only the
+   operator sees the error. After a failed match, a new arrival can start once
    the previous face and torso have both been gone for 0.6 seconds.
    Preview mode shows the current try, the reason for a retry, the countdown
    to the next photo and departure.
@@ -179,7 +245,9 @@ The software cannot check consent or distinguish namesakes.
    30 seconds for either to recover while the channel stays open. Closing the
    tab, switching apps, tapping **Disconnect** or losing the connection ends
    that pairing. The Mac shows the reason and a fresh QR code.
-7. Leave Terminal and regular Chrome open with debugging enabled. Reconnecting
+7. Keep the Mac lid open and leave Terminal and regular Chrome open with
+   debugging enabled. Sleep can disconnect Chrome even when iPad video resumes.
+   Mosaic can bring its own search tab forward when it needs the picker. Reconnecting
    the iPad keeps the approved Chrome connection and in-memory findings.
    A fresh supported full-name match can restore findings, logged as `CACHE`.
    Namesakes can share results. Stopping Mosaic clears session memory.

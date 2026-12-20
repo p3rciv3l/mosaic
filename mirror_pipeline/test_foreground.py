@@ -110,6 +110,14 @@ class ForegroundTests(unittest.TestCase):
         self.assertAlmostEqual(retry[3], 18/30 + 3, places=5)
         self.assertGreaterEqual(retry[2], 240)
 
+    def test_gap_before_retake_discards_the_old_sample_burst(self):
+        stamps = [i/30 for i in range(114)] + [6+i/30 for i in range(15)]
+        events = self.stream([[MAIN]] * len(stamps), timestamps=stamps, retry_at=18)
+        self.assertEqual([e[0] for e in events if e[0] in ('uncertain', 'selected', 'retake')],
+                         ['selected', 'uncertain', 'retake'])
+        retake, = [e for e in events if e[0] == 'retake']
+        self.assertGreaterEqual(retake[3], 6)
+
     def test_retry_waits_for_a_new_dwell_by_the_tracked_face(self):
         left, right = dict(MAIN,x=.12), dict(MAIN,x=.56)
         events = self.stream([[left]]*16 + [[right]]*120 + [[left]]*30, retry_at=16)

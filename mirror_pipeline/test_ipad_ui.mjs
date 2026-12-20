@@ -51,7 +51,7 @@ test('only four failed tries show the red title and it lasts until another arriv
 test('a name, new search, disconnect or hidden feed clears the final notice',()=>{
   const {notice,send}=mirrorBridge();
   for(const next of [{visit:'a',phase:'hidden'},{visit:'a',phase:'handoff'},
-      {visit:'b',phase:'browser'},{visit:'a',name:'Mara Vale',facts:[]},{},
+      {visit:'b',phase:'browser'},{visit:'a',name:'Mara Vale',facts:[]},{},{phase:'reset'},
       {visit:'b',mode:'camera-demo',phase:'exhausted'}]){
     send({visit:'a',phase:'exhausted'});
     assert.equal(notice.hidden,false);

@@ -23,7 +23,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import qrcode
 from qrcode.image.svg import SvgPathImage
 
+from mirror_agents import ASTRA, LABELS, SLOTS, AgentSettings
 from mirror_foreground import PhotoRetry
+from mirror_control import PhoneControl
 from mirror_reveal import MAX_ATTEMPTS, Installation, background, settings, warm_reader
 from mirror_parallel import ParticipantReview
 from reveal_codex import JobError
@@ -41,7 +43,7 @@ MAC_ASSETS = ('ipad.js', 'ipad.css', 'ipad-display.js', 'mosaic.svg', 'mosaic-18
               'mirror_pipeline/static/waterfall-preview.html')
 PAIR_TTL = 15 * 60
 OPERATOR_TIMINGS = ('selected', 'pickerRequested', 'pickerTimedOut', 'fileSelected',
-                    'startTimedOut', 'searchStarted', 'resultsVisible', 'reportRequested', 'pdfVerified',
+                    'startTimedOut', 'searchStarted', 'resultsVisible', 'publicLinks', 'reportRequested', 'pdfVerified',
                     'report', 'firstScout', 'firstSource', 'lensStarted', 'lensFinished',
                     'astraStarted', 'astraReviewed', 'astraApproved', 'astraFailed', 'astraUnresolved',
                     'firstDiscovery', 'firstFactPainted')
@@ -64,7 +66,7 @@ def check_setup():
     """Exercise the pipeline with local fixtures only. Keep any active pairing intact."""
     import unittest
     args = settings(['--source', 'ipad', '--live', '--playwright'])
-    log('CHECK', f'Testing visits, PDF parsing and {args.workers}-worker research with local fixtures.')
+    log('CHECK', f'Testing visits, PDF parsing and teams of {args.workers} and {SLOTS[ASTRA]} with local fixtures.')
     checks = unittest.defaultTestLoader.loadTestsFromNames([
         'test_terminal',
         'test_uploads',
@@ -84,6 +86,9 @@ def check_setup():
         'test_continuous_research',
         'test_source_recovery',
         'test_astra',
+        'test_agents',
+        'test_control',
+        'test_early_search',
         'test_lens',
         'test_mac',
         'test_session_browser.SessionBrowserTests.test_lens_uses_only_the_authorized_report_url_on_one_separate_tab',
@@ -227,12 +232,15 @@ class WirelessVisit:
         self.native = False
         self.pending = None
         args.foreground = True
+        if live_app and args.live:
+            args.clear_after = 3.0
         args.monitor = self.monitor
         self.progress = {}
         self.timings = {}
         self.left = False
         self.painted = None
         self.last_visit = None
+        self.force_blank = False
         self.ready = False
         self.start_at = 0
         self.remaining = self.restored = 0
@@ -395,7 +403,8 @@ class WirelessVisit:
             self.submissions += 1
             if app.attempt == 1:
                 self.visit_count += 1
-            print(f'Visit {self.visit_count} · attempt {app.attempt}/{MAX_ATTEMPTS} · fresh photo.', flush=True)
+            print(f'Visit {self.visit_count} · attempt {app.attempt}/{MAX_ATTEMPTS} · '
+                  f'{len(run.frames)} photo(s) selected for this search.', flush=True)
 
     def display_view(self, run):
         """Keep transport interruptions separate from browser cancellation."""
@@ -491,6 +500,9 @@ class WirelessVisit:
                 print(f'Connected · {self.frames.size} · {app.args.mode}', flush=True)
             if app.camera_stop is None:
                 return None, None
+            if self.force_blank:
+                self.force_blank = False
+                return None, dict(phase='reset', mode=app.args.mode)
             # Blank stale output without interpreting a transport gap as departure.
             self.frames.paused = now - self.last_ping > 2 or now - app.last_frame > 2
             if self.frames.paused:
@@ -600,6 +612,7 @@ class Station:
         self.diagnostic = diagnostic
         self.live_app = live_app
         self.uploads = RecentUploads() if live_app else None
+        self.control = PhoneControl(self) if live_app and not self.mac else None
         self.last_disconnect = ''
         self.finished = asyncio.Event()
         self.visit = self.task = None
@@ -740,20 +753,30 @@ class Station:
         if request.path == '/':
             html = (STATIC / 'wireless.html').read_text()
             if self.live_app:
+                html = html.replace('<details id="phone" hidden>', '<details id="phone">')
                 html = html.replace('<details id="uploads" hidden>', '<details id="uploads">')
                 html = html.replace('Wireless rehearsal', 'Live visits').replace(
-                    'Fictional results only.', 'Get verbal consent before entry for up to four PimEyes searches, '
-                    'public report image links sent to Google Lens and 24 hours of photo review on this Mac.')
+                    'Fictional results only.', 'Get verbal consent for up to four PimEyes searches with earlier '
+                    'photos included on retries, Google Lens for public report image links, operator guidance, '
+                    'public display and 24 hours of photo review on this Mac.')
             return web.Response(text=html, content_type='text/html')
-        if request.path == '/qr':
-            if self.visit:
+        if request.path in ('/qr', '/control-qr'):
+            if request.path == '/control-qr':
+                if not self.control:
+                    raise web.HTTPNotFound()
+                link = self.control.link
+            elif self.visit:
                 raise web.HTTPConflict()
-            img = qrcode.make(self.site + '#' + self.code, image_factory=SvgPathImage)
+            else:
+                link = self.site + '#' + self.code
+            img = qrcode.make(link, image_factory=SvgPathImage)
             return web.Response(body=img.to_string(), content_type='image/svg+xml')
         if not self.visit:
-            return web.json_response(dict(code=self.code, stamp=self.stamp, site=self.site,
-                                          status='mac_ready' if self.mac else 'waiting',
-                                          disconnected=self.last_disconnect))
+            state = dict(code=self.code, stamp=self.stamp, site=self.site,
+                         status='mac_ready' if self.mac else 'waiting', disconnected=self.last_disconnect)
+            if self.live_app and self.live_app.agent_settings:
+                state['nextMode'] = self.live_app.agent_settings.read()
+            return web.json_response(state)
         state = self.status()
         if self.live_app and not self.mac:
             state['participant'] = self.participant()
@@ -789,6 +812,12 @@ class Station:
         if self.live_app:
             run = self.live_app.current
             progress.update(workers=self.live_app.args.workers, activeWorkers=0)
+            settings = getattr(self.live_app, 'agent_settings', None)
+            if settings:
+                mode = run.agent_mode if run else settings.read()
+                progress['agentMode'] = mode
+                if mode == ASTRA:
+                    progress['workers'] = SLOTS[mode]
             if run:
                 with run.lock:
                     progress['elapsed'] = run.elapsed()
@@ -802,7 +831,7 @@ class Station:
                             lines=sum('paintedAt' in fact for fact in run.display_rows()),
                             errors=len(failures),
                             sourceRetries=run.source_retries, sourceIssue=run.source_issue,
-                            workerErrors=sum(kind in ('scout', 'name', 'full', 'discovery', 'parallel', 'astra')
+                            workerErrors=sum(kind in ('scout', 'name', 'full', 'discovery', 'parallel', 'astra', 'lens')
                                              for kind in failures))
         if visit.left:
             progress['reason'] = 'left'
@@ -834,11 +863,19 @@ async def serve(host, diagnostic, launch, live_app=None, preview=False):
             local.router.add_post('/participant', station.operator)
             local.router.add_post('/uploads', station.operator)
         lan = web.Application(middlewares=[no_cache], client_max_size=32768)
+        if station.control:
+            local.router.add_get('/control-qr', station.operator)
+            lan.router.add_get('/control', station.control.handle, allow_head=False)
+            lan.router.add_post('/control', station.control.handle)
         lan.router.add_get('/pair', station.pairing)
         lan.router.add_post('/pair', station.pairing)
         lan.on_shutdown.append(station.shutdown)
         endpoints = [(local, '127.0.0.1'), (lan, host)]
     runners = []
+    if live_app:
+        from mirror_update import Updates
+        # Only the Mac loopback application accepts local search updates.
+        endpoints[0][0].router.add_post('/_update', Updates(live_app, station.port).handle)
     try:
         for app, addr in endpoints:
             runner = web.AppRunner(app, access_log=None)
@@ -901,21 +938,21 @@ if __name__ == '__main__':
         if not options.mac and (ip.is_loopback or ip.is_unspecified or ip.is_multicast):
             raise ValueError('Choose your Mac Wi-Fi address')
         if options.live_visits:
-            log('LIVE', 'Obtain verbal consent before anyone enters view. '
+            log('LIVE', 'Obtain verbal consent including cumulative photos and operator hints before entry. '
                 'Allow the connection in regular Chrome if prompted.')
             log('LENS', 'Include Google Lens in verbal consent. Only a public image link from each '
                 'verified report can be sent to Google.')
             log('REVIEW', 'Include 24-hour photo storage on this Mac in consent, even for no matches. '
                 'Run mosaic uploads to review.')
-            live = Installation(settings(['--source', 'ipad', '--live', '--playwright']), archive=open_archive())
+            live = Installation(settings(['--source', 'ipad', '--live', '--playwright']),
+                                archive=open_archive(), agent_settings=AgentSettings())
             if not options.mac:
                 log('CHROME', 'Connecting to signed-in Chrome and checking PimEyes…')
                 live.session.prepare(live.shutdown)
                 log('CHROME', 'PimEyes ready. Keep Chrome and Terminal open. '
                     'The approved connection stays open across iPad reconnects.')
             background(warm_reader)
-            log('RESEARCH', f'Up to {live.args.workers} {live.args.model} workers ready. '
-                f'One {live.args.browser_model} reviewer checks attribution before display and discovery.')
+            log('RESEARCH', 'Next visitor · ' + LABELS[live.agent_settings.read()])
         asyncio.run(serve(str(ip), options.select_only, options.open, live, options.preview or options.mac))
     except KeyboardInterrupt:
         pass

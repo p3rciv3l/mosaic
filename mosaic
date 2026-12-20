@@ -8,6 +8,10 @@ if [[ "${1:-}" == lens ]]; then
   exec uv run --project "$project" --locked python -Bu "$project/mirror_lens.py" "$@"
 fi
 cd -- "$project"
+if [[ "${1:-}" == agents ]]; then
+  shift
+  exec /usr/bin/python3 -B mirror_agents.py "$@"
+fi
 
 usage() {
   cat <<'HELP'
@@ -21,13 +25,18 @@ mosaic lens        Search a public image URL or a saved report in Google Lens
 mosaic --rehearse  Run the local fictional rehearsal
 mosaic check       Verify setup and the research workflow without a live search
 mosaic status      Check the current session
+mosaic agents      Show the saved team for the next visitor
+mosaic agents astra     Use 20 Astra Ultra + Fast specialists (increased usage)
+mosaic agents standard  Restore 8 Luna Fast workers with Astra review and Lens
+mosaic update      Apply local search changes to future visitors without re-pairing
+mosaic rollback    Restore the previous live search build for future visitors
 mosaic uploads     Open the last 24 hours of Chrome selections in Finder
 mosaic stop        End this session and disconnect the iPad
 
-Live modes can send up to four fresh photos per visit to PimEyes.
+Live modes can send up to four photos per visit to PimEyes, reusing earlier photos on retries.
 Google Lens can receive a public image link from each verified report.
-Verified reports start public research with up to eight parallel workers.
-Obtain verbal consent including 24-hour storage on this Mac before entry.
+Public source links start research with the selected team.
+Obtain verbal consent including operator hints and 24-hour storage on this Mac before entry.
 Keep Terminal open.
 HELP
 }
@@ -44,7 +53,7 @@ if [[ "$port" == 8880 ]]; then
   case "$mode" in
     live) mode=mac ;;
     demo) mode=mac-demo ;;
-    stop|status|help|--help|-h) ;;
+    stop|status|update|rollback|help|--help|-h) ;;
     *) usage >&2; exit 2 ;;
   esac
 fi
@@ -55,7 +64,7 @@ case "$mode" in
   --preview|preview) flags=(--live-visits --preview); requested='live preview' ;;
   --rehearse|rehearse) flags=(); requested='fictional rehearsal' ;;
   uploads) exec /usr/bin/python3 -B mirror_uploads.py ;;
-  status|stop|check) ;;
+  status|stop|check|update|rollback) ;;
   --help|-h|help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -95,6 +104,13 @@ if [[ -n "$pid" ]]; then
     exit 1
   fi
   print "Mosaic is running in $running mode. $url"
+  if [[ "$mode" == update || "$mode" == rollback ]]; then
+    if [[ "$running" == *rehearsal* ]]; then
+      print -u2 'Search updates require a live receiver.'
+      exit 1
+    fi
+    exec .venv/bin/python -Bu mirror_update.py "$mode" "$port"
+  fi
   if [[ "$mode" == status ]]; then
     exec .venv/bin/python -Bu mirror_terminal.py "$url" --once
   fi
@@ -111,6 +127,10 @@ if [[ -n "$pid" ]]; then
   exec .venv/bin/python -Bu mirror_terminal.py "$url"
 fi
 
+if [[ "$mode" == update || "$mode" == rollback ]]; then
+  print -u2 'No live receiver to update.'
+  exit 1
+fi
 if [[ "$mode" == status || "$mode" == stop ]]; then
   print 'Mosaic is stopped.'
   exit 0
